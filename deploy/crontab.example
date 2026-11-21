@@ -1,0 +1,7 @@
+# crontab -e   (به‌عنوان کاربری که docker را اجرا می‌کند)
+# تولید سفرهای ۳ روز آینده، هر شب ساعت ۲
+0 2 * * * cd /opt/hammasir/backend && docker compose -f deploy/docker-compose.yml --env-file deploy/.env exec -T api python -m app.jobs.generate_trips --days 3 >> /var/log/hammasir-jobs.log 2>&1
+# بستن سفرهای بلاتکلیف، هر ساعت
+0 * * * * cd /opt/hammasir/backend && docker compose -f deploy/docker-compose.yml --env-file deploy/.env exec -T api python -m app.jobs.close_stale_trips >> /var/log/hammasir-jobs.log 2>&1
+# پشتیبان دیتابیس، هر شب ساعت ۳
+0 3 * * * /opt/hammasir/backend/deploy/backup.sh >> /var/log/hammasir-jobs.log 2>&1
