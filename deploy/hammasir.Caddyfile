@@ -1,0 +1,31 @@
+# بلوک سایت «هم‌مسیر» برای Caddy؛ HTTPS (گواهی) را خود Caddy می‌گیرد.
+YOUR_SUBDOMAIN {
+	encode gzip
+
+	request_body {
+		max_size 10MB
+	}
+
+	# مستندات خودکار API در محیط واقعی بسته است
+	@docs path /api/docs* /api/redoc* /api/openapi.json
+	respond @docs 404
+
+	# API (پنل و هر دو اپ)؛ پیشوند /api حذف می‌شود
+	handle_path /api/* {
+		reverse_proxy 127.0.0.1:8001
+	}
+
+	# دانلود مستقیم APK ها
+	handle /download/* {
+		root * /var/www/hammasir
+		header Content-Disposition attachment
+		file_server
+	}
+
+	# پنل ادمین (SPA)
+	handle {
+		root * /var/www/hammasir/panel
+		try_files {path} /index.html
+		file_server
+	}
+}

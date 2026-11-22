@@ -11,7 +11,11 @@ PORT=8001
 echo ">>> نصب بسته‌های سیستمی"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y python3 python3-venv python3-pip postgresql nginx certbot python3-certbot-nginx openssl
+# اگر Caddy از قبل روی سرور است (پروژه‌ی دیگر)، Nginx نصب نمی‌شود تا پورت ۸۰/۴۴۳ تداخل نکند
+if systemctl is-active --quiet caddy; then WEB=caddy; else WEB=nginx; fi
+echo "   وب‌سرور: $WEB"
+apt-get install -y python3 python3-venv python3-pip postgresql openssl
+[ "$WEB" = nginx ] && apt-get install -y nginx certbot python3-certbot-nginx
 
 echo ">>> کاربر سرویس و دیتابیس"
 id hammasir >/dev/null 2>&1 || useradd --system --home "$APP_DIR" --shell /usr/sbin/nologin hammasir
@@ -70,11 +74,27 @@ systemctl enable --now hammasir-api
 sleep 3
 curl -fsS "http://127.0.0.1:$PORT/openapi.json" >/dev/null && echo "   API بالا آمد" || { echo "!!! API بالا نیامد: journalctl -u hammasir-api -n 50"; exit 1; }
 
-echo ">>> Nginx"
 mkdir -p /var/www/hammasir/panel /var/www/hammasir/download
-sed "s/YOUR_SUBDOMAIN/$DOMAIN/" "$APP_DIR/deploy/hammasir.nginx.conf" > /etc/nginx/sites-available/hammasir.conf
-ln -sf /etc/nginx/sites-available/hammasir.conf /etc/nginx/sites-enabled/hammasir.conf
-nginx -t && systemctl reload nginx
+chmod -R a+rX /var/www/hammasir
+if [ "$WEB" = caddy ]; then
+  echo ">>> Caddy"
+  sed "s/YOUR_SUBDOMAIN/$DOMAIN/" "$APP_DIR/deploy/hammasir.Caddyfile" > /etc/caddy/hammasir.caddy
+  if ! grep -q "import /etc/caddy/hammasir.caddy" /etc/caddy/Caddyfile; then
+    cp /etc/caddy/Caddyfile "/etc/caddy/Caddyfile.bak-$(date +%s)"
+    printf '\nimport /etc/caddy/hammasir.caddy\n' >> /etc/caddy/Caddyfile
+  fi
+  if caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile; then
+    systemctl reload caddy
+  else
+    echo "!!! تنظیم Caddy نامعتبر است؛ فایل اصلی را از Caddyfile.bak-* برگردانید. Caddy دست نخورد."
+    exit 1
+  fi
+else
+  echo ">>> Nginx"
+  sed "s/YOUR_SUBDOMAIN/$DOMAIN/" "$APP_DIR/deploy/hammasir.nginx.conf" > /etc/nginx/sites-available/hammasir.conf
+  ln -sf /etc/nginx/sites-available/hammasir.conf /etc/nginx/sites-enabled/hammasir.conf
+  nginx -t && systemctl reload nginx
+fi
 
 echo ">>> کارهای زمان‌بندی‌شده و پشتیبان"
 mkdir -p /var/backups/hammasir
@@ -91,6 +111,6 @@ cat <<DONE
 
 تمام شد. مراحل بعد:
   1) ساخت مدیر ارشد:   cd $APP_DIR && sudo -u hammasir venv/bin/python create_admin.py
-  2) وقتی DNS زیردامنه به این سرور اشاره کرد:   certbot --nginx -d $DOMAIN
+  2) HTTPS: اگر Caddy است خودکار گرفته می‌شود؛ اگر Nginx است:  certbot --nginx -d $DOMAIN
   3) آپلود پنل در /var/www/hammasir/panel و APK ها در /var/www/hammasir/download
 DONE
