@@ -660,6 +660,49 @@ def change_my_password(
 
 
 # =========================================================
+# ویرایش مشخصات کاربر توسط مدیر
+# =========================================================
+
+class UpdateUserRequest(BaseModel):
+    first_name: str | None = Field(default=None, max_length=100)
+    last_name: str | None = Field(default=None, max_length=100)
+    phone: str | None = Field(default=None, max_length=20)
+
+
+@router.patch(
+    "/{user_id}",
+    response_model=UserProfileResponse,
+)
+def update_user(
+    user_id: int,
+    data: UpdateUserRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if current_user.role not in MANAGEMENT_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="شما مجوز ویرایش کاربران را ندارید",
+        )
+
+    user = get_user_or_404(db, user_id)
+    check_user_management_access(current_user, user)
+
+    fields = data.model_dump(exclude_unset=True)
+
+    if "first_name" in fields:
+        user.first_name = (fields["first_name"] or "").strip() or None
+    if "last_name" in fields:
+        user.last_name = (fields["last_name"] or "").strip() or None
+    if "phone" in fields:
+        user.phone = (fields["phone"] or "").strip() or None
+
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+# =========================================================
 # تغییر وضعیت کاربر
 # =========================================================
 
