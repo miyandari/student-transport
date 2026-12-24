@@ -9,8 +9,8 @@
 1. ساخت محیط مجازی و نصب وابستگی‌ها:
 
    ```bash
-   python -m venv .venv
-   .venv\Scripts\activate        # ویندوز
+   python -m venv .venv313
+   .venv313\Scripts\activate        # ویندوز
    pip install -r requirements.txt
    ```
 
