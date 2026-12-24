@@ -127,13 +127,13 @@ class ManifestResponse(BaseModel):
 
 class ScanBody(BaseModel):
     qr_token: str = Field(min_length=10, max_length=100)
-    # true: راننده سوار شدن دانشجوی بدون رزرو را تأیید کرده است
+    # برای سازگاری با نسخه‌های قدیمی اپ نگه داشته شده؛ دیگر الزامی نیست.
     confirm_walk_in: bool = False
     station_id: int | None = None
 
 
 class ScanResult(BaseModel):
-    # boarded | already | needs_confirm | full | rejected
+    # boarded | already | full | rejected
     result: str
     student_id: int | None = None
     name: str | None = None
@@ -454,6 +454,7 @@ def driver_manifest(
         .filter(
             BoardingRequest.trip_id == trip.id,
             BoardingRequest.status == "pending",
+            BoardingRequest.requires_driver_approval.is_(True),
         )
         .order_by(BoardingRequest.requested_at.asc())
         .all()
@@ -486,9 +487,9 @@ def driver_scan(
     اسکن QR دانشجو هنگام سوار شدن.
 
     - رزرو فعال دارد: بی‌صدا سوار ثبت می‌شود (result=boarded).
+    - رزرو ندارد: در صورت ظرفیت آزاد، خودکار به‌عنوان مسافر بدون رزرو ثبت می‌شود.
+      چون مقصد در اسکن راننده مشخص نیست، بازه از ایستگاه سوارشدن تا انتهای مسیر مبناست.
     - قبلاً سوار شده: بی‌اثر (result=already).
-    - رزرو ندارد: بدون تأیید راننده ثبت نمی‌شود (result=needs_confirm)؛
-      با confirm_walk_in=true به‌عنوان مسافر بدون رزرو ثبت می‌شود.
     خطای QR نامعتبر 404 است؛ ظرفیت پر result=full و سایر رد شدن‌ها result=rejected.
     """
     from app.services.trip_passenger_service import board_passenger
@@ -541,8 +542,8 @@ def driver_scan(
     )
     has_res = reservation is not None
 
-    if not has_res and not body.confirm_walk_in:
-        return out("needs_confirm", has_reservation=False)
+    # اگر رزرو ندارد نیز با احراز هویت QR و ظرفیت آزاد، ثبت سوارشدن خودکار است.
+    # برای چنین مسافری مقصد نامشخص است؛ بک‌اند محافظه‌کارانه کل مسیر را مبنا می‌گیرد.
 
     station_id = body.station_id or (reservation.station_id if reservation else None)
     standing = bool(reservation.is_standing) if reservation else False

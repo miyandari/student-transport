@@ -1,6 +1,7 @@
 from sqlalchemy import (
     Column,
     Integer,
+    BigInteger,
     String,
     Date,
     Boolean,
@@ -55,7 +56,7 @@ class Contract(Base):
     )
 
     contract_amount = Column(
-        Integer,
+        BigInteger,
         nullable=True,
     )
 

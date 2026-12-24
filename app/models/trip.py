@@ -4,6 +4,7 @@ from sqlalchemy import (
     String,
     Date,
     DateTime,
+    JSON,
     Boolean,
     ForeignKey,
     CheckConstraint,
@@ -92,6 +93,17 @@ class Trip(Base):
     )
 
     actual_arrival_time = Column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    # نسخه ثابت مسیر در زمان شروع سفر؛ تغییرات بعدی Route روی این سفر اثر ندارد.
+    route_snapshot = Column(
+        JSON,
+        nullable=True,
+    )
+
+    route_snapshot_created_at = Column(
         DateTime(timezone=True),
         nullable=True,
     )

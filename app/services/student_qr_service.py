@@ -34,6 +34,7 @@ def generate_unique_qr_token(db: Session) -> str:
 def ensure_student_qr_token(
     db: Session,
     student: Student,
+    commit: bool = True,
 ) -> Student:
 
     if student.qr_token:
@@ -41,8 +42,9 @@ def ensure_student_qr_token(
 
     student.qr_token = generate_unique_qr_token(db)
 
-    db.commit()
-    db.refresh(student)
+    if commit:
+        db.commit()
+        db.refresh(student)
 
     return student
 

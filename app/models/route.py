@@ -3,6 +3,7 @@ from sqlalchemy import (
     Integer,
     String,
     Boolean,
+    JSON,
     ForeignKey,
     CheckConstraint,
     Index,
@@ -49,6 +50,10 @@ class Route(Base):
         String(1000),
         nullable=True,
     )
+
+    geometry = Column(JSON, nullable=True)
+
+    geometry_version = Column(Integer, nullable=False, default=0)
 
     is_active = Column(
         Boolean,

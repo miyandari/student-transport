@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict
 class BoardingRequestCreate(BaseModel):
     trip_id: int
     boarding_station_id: int | None = None
+    alighting_station_id: int | None = None
     is_standing: bool = False
 
 
@@ -16,6 +17,7 @@ class BoardingRequestResponse(BaseModel):
     trip_id: int
     student_id: int
     boarding_station_id: int | None = None
+    alighting_station_id: int | None = None
     is_standing: bool
     status: str
     requested_at: datetime

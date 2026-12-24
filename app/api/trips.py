@@ -24,6 +24,7 @@ from app.schemas.trip import (
     TripFromScheduleCreate,
     DailyTripGenerationRequest,
     TripAssignmentUpdate,
+    TripRouteResponse,
 )
 
 from app.core.dependencies import (
@@ -55,6 +56,7 @@ from app.services.trip_assignment_service import (
 )
 
 from app.services.eta_service import get_next_station
+from app.services.trip_route_snapshot_service import get_trip_route_snapshot
 
 
 router = APIRouter(
@@ -1164,6 +1166,51 @@ def get_trip(
     )
 
     return trip
+
+
+@router.get(
+    "/{trip_id}/route",
+    response_model=TripRouteResponse,
+)
+def get_trip_route(
+    trip_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """مسیر مؤثر سفر؛ قبل از شروع آخرین نسخه مسیر و پس از شروع snapshot ثابت."""
+    trip = _get_trip(
+        db=db,
+        trip_id=trip_id,
+    )
+
+    if current_user.role == Roles.COMPANY_ADMIN:
+        check_trip_company_access(
+            db=db,
+            current_user=current_user,
+            trip_id=trip_id,
+        )
+    else:
+        _check_trip_university_access(
+            current_user=current_user,
+            trip=trip,
+        )
+
+    _check_driver_trip_access(
+        trip=trip,
+        current_user=current_user,
+    )
+
+    route_snapshot, is_snapshot = get_trip_route_snapshot(
+        db,
+        trip=trip,
+    )
+
+    return {
+        "trip_id": trip.id,
+        "is_snapshot": is_snapshot,
+        "snapshot_created_at": trip.route_snapshot_created_at,
+        "route": route_snapshot,
+    }
 
 
 # =========================================================

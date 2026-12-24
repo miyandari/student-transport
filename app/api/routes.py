@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -474,4 +475,32 @@ def update_route_status(
         db.rollback()
         raise
 
+    return route
+
+class RouteGeometryUpdate(BaseModel):
+    type: str = Field(default="LineString", pattern="^LineString$")
+    coordinates: list[list[float]] = Field(min_length=2, max_length=20000)
+
+
+@router.patch("/{route_id}/geometry", response_model=RouteResponse)
+def update_route_geometry(
+    route_id: int,
+    geometry_data: RouteGeometryUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    check_management_role(current_user)
+    route = get_route_or_404(db, route_id)
+    check_university_access(current_user=current_user, university_id=route.university_id)
+    for point in geometry_data.coordinates:
+        if len(point) != 2 or not (-180 <= point[0] <= 180) or not (-90 <= point[1] <= 90):
+            raise HTTPException(status_code=400, detail="مختصات مسیر نامعتبر است")
+    route.geometry = {"type": "LineString", "coordinates": geometry_data.coordinates}
+    route.geometry_version = (route.geometry_version or 0) + 1
+    try:
+        db.commit()
+        db.refresh(route)
+    except Exception:
+        db.rollback()
+        raise
     return route

@@ -345,3 +345,9 @@ class TripStatusUpdate(BaseModel):
         value: str,
     ) -> str:
         return _normalize_status(value)
+
+class TripRouteResponse(BaseModel):
+    trip_id: int
+    is_snapshot: bool
+    snapshot_created_at: datetime | None = None
+    route: dict | None = None

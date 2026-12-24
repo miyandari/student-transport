@@ -43,6 +43,13 @@ class BoardingRequest(Base):
         index=True,
     )
 
+    alighting_station_id = Column(
+        Integer,
+        ForeignKey("stations.id"),
+        nullable=True,
+        index=True,
+    )
+
     is_standing = Column(
         Boolean,
         default=False,
@@ -96,6 +103,12 @@ class BoardingRequest(Base):
 
     boarding_station = relationship(
         "Station",
+        foreign_keys=[boarding_station_id],
+    )
+
+    alighting_station = relationship(
+        "Station",
+        foreign_keys=[alighting_station_id],
     )
 
     responded_by = relationship(
@@ -119,6 +132,14 @@ class BoardingRequest(Base):
             OR boarding_station_id > 0
             """,
             name="ck_boarding_requests_station_id_positive",
+        ),
+
+        CheckConstraint(
+            """
+            alighting_station_id IS NULL
+            OR alighting_station_id > 0
+            """,
+            name="ck_boarding_requests_alighting_station_id_positive",
         ),
 
         CheckConstraint(

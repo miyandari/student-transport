@@ -192,7 +192,7 @@ def contract_snapshot(
             else None
         ),
         "contract_amount": (
-            float(contract.contract_amount)
+            int(contract.contract_amount)
             if contract.contract_amount is not None
             else None
         ),

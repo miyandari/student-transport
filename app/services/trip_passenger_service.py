@@ -314,50 +314,167 @@ def count_seats_committed(
     return reserved + walk_in_seated
 
 
+def _route_station_orders(db: Session, trip: Trip) -> dict[int, int]:
+    """ترتیب ایستگاه‌های مسیر سفر را برمی‌گرداند."""
+    if trip.service is None or trip.service.route_id is None:
+        return {}
+    rows = (
+        db.query(RouteStation.station_id, RouteStation.stop_order)
+        .filter(RouteStation.route_id == trip.service.route_id)
+        .order_by(RouteStation.stop_order.asc())
+        .all()
+    )
+    return {station_id: order for station_id, order in rows}
+
+
+def _station_interval(
+    orders: dict[int, int],
+    boarding_station_id: int | None,
+    alighting_station_id: int | None,
+) -> tuple[int, int] | None:
+    if len(orders) < 2:
+        return None
+    first = min(orders.values())
+    last = max(orders.values())
+    # ایستگاه قدیمی/ناموجود را محافظه‌کارانه کل مسیر فرض می‌کنیم تا
+    # اطلاعات ناقص باعث آزاد نشان‌دادن ظرفیت واقعی نشود.
+    start = (
+        orders.get(boarding_station_id, first)
+        if boarding_station_id is not None
+        else first
+    )
+    end = (
+        orders.get(alighting_station_id, last)
+        if alighting_station_id is not None
+        else last
+    )
+    if start >= end:
+        return None
+    return start, end
+
+
+def _max_segment_occupancy(
+    intervals: list[tuple[int, int]],
+    candidate: tuple[int, int],
+) -> int:
+    start, end = candidate
+    return max(
+        (
+            sum(1 for a, b in intervals if a <= segment and b > segment)
+            for segment in range(start, end)
+        ),
+        default=0,
+    )
+
+
+def get_segment_occupancy(
+    db: Session,
+    trip: Trip,
+    *,
+    is_standing: bool,
+    boarding_station_id: int | None,
+    alighting_station_id: int | None,
+) -> int | None:
+    """بیشترین اشغال فعلی در قطعاتی که مسافر جدید طی می‌کند؛ None یعنی مسیر قابل محاسبه نیست."""
+    orders = _route_station_orders(db, trip)
+    candidate = _station_interval(orders, boarding_station_id, alighting_station_id)
+    if candidate is None:
+        return None
+
+    trip_passengers = (
+        db.query(TripPassenger)
+        .filter(
+            TripPassenger.trip_id == trip.id,
+            TripPassenger.boarding_time.is_not(None),
+        )
+        .all()
+    )
+    # رزرو دانشجویی که قبلاً سوار شده (حتی اگر بعداً پیاده شده باشد)
+    # نباید دوباره به‌عنوان تعهد رزرو شمرده شود.
+    boarded_ids = {p.student_id for p in trip_passengers}
+    active_passengers = [
+        p for p in trip_passengers
+        if p.alighting_time is None and p.is_standing is is_standing
+    ]
+
+    intervals: list[tuple[int, int]] = []
+
+    # رزرو فعال تا مقصد نهایی تعهد ظرفیت محسوب می‌شود؛ اگر دانشجو سوار شده،
+    # بازه واقعی TripPassenger جای رزرو را می‌گیرد تا دوباره‌شماری نشود.
+    reservations = (
+        db.query(Reservation)
+        .filter(
+            Reservation.trip_id == trip.id,
+            Reservation.status == "active",
+            Reservation.is_standing.is_(is_standing),
+        )
+        .all()
+    )
+    for reservation in reservations:
+        if reservation.student_id in boarded_ids:
+            continue
+        interval = _station_interval(orders, reservation.station_id, None)
+        if interval is not None:
+            intervals.append(interval)
+
+    for passenger in active_passengers:
+        interval = _station_interval(
+            orders,
+            passenger.boarding_station_id,
+            passenger.alighting_station_id,
+        )
+        if interval is not None:
+            intervals.append(interval)
+
+    return _max_segment_occupancy(intervals, candidate)
+
+
 def get_available_boarding_mode(
     db: Session,
     trip: Trip,
     requested_is_standing: bool,
+    *,
+    boarding_station_id: int | None = None,
+    alighting_station_id: int | None = None,
 ) -> bool | None:
-    seated_count = count_seats_committed(
-        db,
-        trip.id,
-    )
+    orders = _route_station_orders(db, trip)
+    candidate = _station_interval(orders, boarding_station_id, alighting_station_id)
 
-    standing_count = count_onboard_standing_passengers(
-        db,
-        trip.id,
-    )
+    # اگر مسیر یا ایستگاه‌های قدیمی اطلاعات کافی ندارند، رفتار محافظه‌کارانه‌ی
+    # قبلی حفظ می‌شود و کل ظرفیت سفر مبنا قرار می‌گیرد.
+    if candidate is None:
+        seated_count = count_seats_committed(db, trip.id)
+        standing_count = count_onboard_standing_passengers(db, trip.id)
+    else:
+        seated_count = get_segment_occupancy(
+            db, trip, is_standing=False,
+            boarding_station_id=boarding_station_id,
+            alighting_station_id=alighting_station_id,
+        ) or 0
+        standing_count = get_segment_occupancy(
+            db, trip, is_standing=True,
+            boarding_station_id=boarding_station_id,
+            alighting_station_id=alighting_station_id,
+        ) or 0
 
     seated_capacity = trip.seated_capacity or 0
     standing_capacity = trip.standing_capacity or 0
 
     if requested_is_standing:
-        if (
-            trip.allow_standing
-            and standing_count < standing_capacity
-        ):
-            return True
-
-        return None
-
+        return True if trip.allow_standing and standing_count < standing_capacity else None
     if seated_count < seated_capacity:
         return False
-
-    if (
-        trip.allow_standing
-        and standing_count < standing_capacity
-    ):
+    if trip.allow_standing and standing_count < standing_capacity:
         return True
-
     return None
-
 
 def validate_passenger_capacity(
     db: Session,
     trip: Trip,
     is_standing: bool,
     student_id: int | None = None,
+    boarding_station_id: int | None = None,
+    alighting_station_id: int | None = None,
 ) -> None:
     if is_standing:
         if not trip.allow_standing:
@@ -366,10 +483,18 @@ def validate_passenger_capacity(
                 detail="ایستادن در این سفر مجاز نیست",
             )
 
-        current_standing = count_onboard_standing_passengers(
-            db=db,
-            trip_id=trip.id,
+        current_standing = get_segment_occupancy(
+            db,
+            trip,
+            is_standing=True,
+            boarding_station_id=boarding_station_id,
+            alighting_station_id=alighting_station_id,
         )
+        if current_standing is None:
+            current_standing = count_onboard_standing_passengers(
+                db=db,
+                trip_id=trip.id,
+            )
 
         if (
             trip.standing_capacity is not None
@@ -390,18 +515,20 @@ def validate_passenger_capacity(
     ):
         return
 
-    current_seated = count_seats_committed(
-        db=db,
-        trip_id=trip.id,
+    current_seated = get_segment_occupancy(
+        db,
+        trip,
+        is_standing=False,
+        boarding_station_id=boarding_station_id,
+        alighting_station_id=alighting_station_id,
     )
+    if current_seated is None:
+        current_seated = count_seats_committed(db=db, trip_id=trip.id)
 
-    if (
-        trip.seated_capacity is not None
-        and current_seated >= trip.seated_capacity
-    ):
+    if trip.seated_capacity is not None and current_seated >= trip.seated_capacity:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="ظرفیت صندلی‌های این سفر تکمیل شده است",
+            detail="ظرفیت صندلی در بخشی از مسیر انتخاب‌شده تکمیل است",
         )
 
 
@@ -502,6 +629,8 @@ def create_trip_passenger(
         trip,
         is_standing,
         student.id,
+        boarding_station_id,
+        alighting_station_id,
     )
 
     passenger = TripPassenger(
@@ -527,6 +656,7 @@ def board_passenger(
     boarding_method: str,
     is_standing: bool,
     boarding_station_id: int | None,
+    alighting_station_id: int | None = None,
     commit: bool = True,
 ) -> TripPassenger:
 
@@ -567,6 +697,14 @@ def board_passenger(
             "ایستگاه سوارشدن",
         )
 
+    if alighting_station_id is not None:
+        validate_station_for_trip(
+            db,
+            trip,
+            alighting_station_id,
+            "ایستگاه پیاده‌شدن",
+        )
+
     # دانشجوی دارای رزرو فعال همیشه روی صندلی می‌نشیند
     if has_active_reservation(db, trip.id, student.id):
         is_standing = False
@@ -576,6 +714,8 @@ def board_passenger(
         trip,
         is_standing,
         student.id,
+        boarding_station_id,
+        alighting_station_id,
     )
 
     passenger = TripPassenger(
@@ -583,6 +723,7 @@ def board_passenger(
         student_id=student.id,
         boarding_time=datetime.now(timezone.utc),
         boarding_station_id=boarding_station_id,
+        alighting_station_id=alighting_station_id,
         boarding_method=boarding_method,
         is_standing=is_standing,
     )

@@ -67,6 +67,8 @@ def check_view_role(
 def get_route_or_404(
     db: Session,
     route_id: int,
+    *,
+    for_update: bool = False,
 ) -> Route:
 
     if route_id <= 0:
@@ -75,11 +77,15 @@ def get_route_or_404(
             detail="شناسه مسیر نامعتبر است",
         )
 
-    route = (
+    query = (
         db.query(Route)
         .filter(Route.id == route_id)
-        .first()
     )
+
+    if for_update:
+        query = query.with_for_update()
+
+    route = query.first()
 
     if route is None:
         raise HTTPException(
@@ -215,6 +221,7 @@ def create_route_station(
     route = get_route_or_404(
         db,
         data.route_id,
+        for_update=True,
     )
 
     station = get_station_or_404(
@@ -435,6 +442,7 @@ def get_route_station(
     route = get_route_or_404(
         db,
         route_station.route_id,
+        for_update=True,
     )
 
     check_route_access(
@@ -484,6 +492,7 @@ def update_route_station(
     route = get_route_or_404(
         db,
         route_station.route_id,
+        for_update=True,
     )
 
     check_university_access(
@@ -596,6 +605,7 @@ def delete_route_station(
     route = get_route_or_404(
         db,
         route_station.route_id,
+        for_update=True,
     )
 
     check_university_access(

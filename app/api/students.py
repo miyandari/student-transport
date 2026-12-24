@@ -1,13 +1,15 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models.student import Student
 from app.models.user import User
 from app.models.university import University
-from app.schemas.student import StudentCreate, StudentResponse
+from app.schemas.student import StudentCreate, StudentCreateWithAccount, StudentResponse
 from app.core.dependencies import get_current_user
 from app.core.roles import Roles
+from app.core.security import hash_password
 from app.services.student_qr_service import (
     ensure_student_qr_token,
     regenerate_student_qr_token,
@@ -110,7 +112,7 @@ def get_student_or_404(
     status_code=status.HTTP_201_CREATED
 )
 def create_student(
-    student_data: StudentCreate,
+    student_data: StudentCreateWithAccount,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -187,6 +189,17 @@ def create_student(
             detail="این شماره دانشجویی قبلاً در این دانشگاه ثبت شده است"
         )
 
+    existing_username = (
+        db.query(User)
+        .filter(User.username == student_number)
+        .first()
+    )
+    if existing_username:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="این شماره دانشجویی قبلاً به‌عنوان نام کاربری ثبت شده است"
+        )
+
     if national_id:
         existing_national_id = (
             db.query(Student)
@@ -221,6 +234,20 @@ def create_student(
             db,
             student,
         )
+
+        student_user = User(
+            university_id=student.university_id,
+            student_id=student.id,
+            username=student.student_number,
+            password_hash=hash_password(student_data.initial_password),
+            first_name=student.first_name,
+            last_name=student.last_name,
+            phone=student.phone,
+            role=Roles.STUDENT,
+            is_active=student.is_active,
+            must_change_password=True,
+        )
+        db.add(student_user)
 
         db.commit()
         db.refresh(student)
@@ -493,6 +520,13 @@ def update_student_status(
     )
 
     student.is_active = is_active
+    student_user = (
+        db.query(User)
+        .filter(User.student_id == student.id)
+        .first()
+    )
+    if student_user is not None:
+        student_user.is_active = is_active
 
     try:
         db.commit()
@@ -615,6 +649,21 @@ def update_student(
                 detail="این کد ملی قبلاً ثبت شده است"
             )
 
+    student_user = (
+        db.query(User)
+        .filter(User.student_id == student.id)
+        .first()
+    )
+    username_query = db.query(User).filter(User.username == student_number)
+    if student_user is not None:
+        username_query = username_query.filter(User.id != student_user.id)
+    username_owner = username_query.first()
+    if username_owner is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="این شماره دانشجویی قبلاً به‌عنوان نام کاربری ثبت شده است"
+        )
+
     student.student_number = student_number
     student.first_name = first_name
     student.last_name = last_name
@@ -622,6 +671,14 @@ def update_student(
     student.national_id = national_id
     student.phone = phone
     student.is_active = student_data.is_active
+
+    if student_user is not None:
+        student_user.username = student_number
+        student_user.first_name = first_name
+        student_user.last_name = last_name
+        student_user.phone = phone
+        student_user.university_id = student.university_id
+        student_user.is_active = student_data.is_active
 
     try:
         db.commit()
@@ -631,3 +688,91 @@ def update_student(
         raise
 
     return student
+
+
+class StudentPasswordResetRequest(BaseModel):
+    new_password: str = Field(min_length=8, max_length=64)
+
+
+@router.patch("/{student_id}/password")
+def reset_student_password(
+    student_id: int,
+    password_data: StudentPasswordResetRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if current_user.role not in MANAGEMENT_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="شما مجوز تغییر رمز دانشجو را ندارید"
+        )
+
+    student = get_student_or_404(db, student_id)
+    check_university_access(current_user, student.university_id)
+
+    student_user = (
+        db.query(User)
+        .filter(User.student_id == student.id)
+        .first()
+    )
+
+    if student_user is None:
+        username_owner = (
+            db.query(User)
+            .filter(User.username == student.student_number)
+            .first()
+        )
+        if username_owner is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="شماره دانشجویی این فرد با نام کاربری حساب دیگری تداخل دارد"
+            )
+
+        student_user = User(
+            university_id=student.university_id,
+            student_id=student.id,
+            username=student.student_number,
+            password_hash=hash_password(password_data.new_password),
+            first_name=student.first_name,
+            last_name=student.last_name,
+            phone=student.phone,
+            role=Roles.STUDENT,
+            is_active=student.is_active,
+            must_change_password=True,
+        )
+        db.add(student_user)
+    else:
+        username_owner = (
+            db.query(User)
+            .filter(
+                User.username == student.student_number,
+                User.id != student_user.id,
+            )
+            .first()
+        )
+        if username_owner is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="شماره دانشجویی این فرد با نام کاربری حساب دیگری تداخل دارد"
+            )
+        student_user.username = student.student_number
+        student_user.university_id = student.university_id
+        student_user.role = Roles.STUDENT
+        student_user.first_name = student.first_name
+        student_user.last_name = student.last_name
+        student_user.phone = student.phone
+        student_user.password_hash = hash_password(password_data.new_password)
+        student_user.is_active = student.is_active
+        student_user.must_change_password = True
+
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        "message": "رمز دانشجو با موفقیت بازنشانی شد؛ دانشجو باید در ورود بعدی رمز را تغییر دهد",
+        "username": student_user.username,
+        "must_change_password": True,
+    }

@@ -16,7 +16,6 @@ class TripPassengerCreate(BaseModel):
     boarding_method: str = Field(min_length=1, max_length=50)
     is_standing: bool = False
     boarding_station_id: int | None = None
-    alighting_station_id: int | None = None
 
     @field_validator("boarding_method")
     @classmethod
@@ -55,7 +54,6 @@ class TripPassengerBoardRequest(BaseModel):
     )
     is_standing: bool = False
     boarding_station_id: int | None = None
-
     @field_validator("boarding_method")
     @classmethod
     def validate_boarding_method(cls, value: str) -> str:

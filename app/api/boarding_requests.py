@@ -169,6 +169,7 @@ def create_boarding_request_endpoint(
         student_id=current_user.student_id,
         trip_id=request_data.trip_id,
         boarding_station_id=request_data.boarding_station_id,
+        alighting_station_id=request_data.alighting_station_id,
         is_standing=request_data.is_standing,
         requires_driver_approval=False,
     )
@@ -177,7 +178,7 @@ def create_boarding_request_endpoint(
 
 
 # =========================================================
-# Student: Scan Station QR and Create Boarding Request
+# Student: Scan Station QR and Check Segment Capacity
 # =========================================================
 
 @router.post(
@@ -213,8 +214,9 @@ def scan_station_qr_endpoint(
         student_id=current_user.student_id,
         trip_id=request_data.trip_id,
         boarding_station_id=request_data.boarding_station_id,
+        alighting_station_id=request_data.alighting_station_id,
         is_standing=request_data.is_standing,
-        requires_driver_approval=True,
+        requires_driver_approval=False,
     )
 
     return request

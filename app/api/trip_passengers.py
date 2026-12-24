@@ -344,6 +344,7 @@ def board_passenger_endpoint(
         boarding_method=passenger_data.boarding_method,
         is_standing=passenger_data.is_standing,
         boarding_station_id=passenger_data.boarding_station_id,
+        alighting_station_id=passenger_data.alighting_station_id,
     )
 
     return passenger
@@ -409,6 +410,7 @@ def board_passenger_by_qr(
         boarding_method="qr",
         is_standing=passenger_data.is_standing,
         boarding_station_id=passenger_data.boarding_station_id,
+        alighting_station_id=passenger_data.alighting_station_id,
     )
 
     return passenger

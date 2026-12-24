@@ -35,6 +35,8 @@ class RouteResponse(BaseModel):
     direction: str
     description: str | None
     is_active: bool
+    geometry: dict | None = None
+    geometry_version: int = 0
 
     class Config:
         from_attributes = True

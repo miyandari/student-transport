@@ -13,7 +13,11 @@ from app.models.trip_passenger import TripPassenger
 from app.models.user import User
 from app.services.notification_service import create_notification
 from app.services.student_penalty_service import validate_student_not_blocked
-from app.services.trip_passenger_service import board_passenger
+from app.services.trip_passenger_service import (
+    board_passenger,
+    get_available_boarding_mode as get_segment_available_boarding_mode,
+    validate_station_for_trip,
+)
 
 
 ACTIVE_TRIP_STATUSES = {"boarding", "in_progress"}
@@ -278,47 +282,16 @@ def get_available_boarding_mode(
     *,
     trip: Trip,
     requested_is_standing: bool,
+    boarding_station_id: int | None = None,
+    alighting_station_id: int | None = None,
 ) -> bool | None:
-    """
-    تعیین می‌کند درخواست با چه حالتی می‌تواند سوار شود:
-
-    False = نشسته
-    True = ایستاده
-    None = هیچ ظرفیتی وجود ندارد
-
-    برای درخواست عادی که حالت ایستاده را مشخص نکرده باشد،
-    ابتدا صندلی بررسی می‌شود و در صورت تکمیل صندلی‌ها،
-    ظرفیت ایستاده بررسی خواهد شد.
-    """
-
-    seated_count, standing_count = get_trip_capacity(
+    return get_segment_available_boarding_mode(
         db,
-        trip=trip,
+        trip,
+        requested_is_standing,
+        boarding_station_id=boarding_station_id,
+        alighting_station_id=alighting_station_id,
     )
-
-    seated_capacity = trip.seated_capacity or 0
-    standing_capacity = trip.standing_capacity or 0
-
-    if requested_is_standing:
-        if (
-            trip.allow_standing
-            and standing_count < standing_capacity
-        ):
-            return True
-
-        return None
-
-    if seated_count < seated_capacity:
-        return False
-
-    if (
-        trip.allow_standing
-        and standing_count < standing_capacity
-    ):
-        return True
-
-    return None
-
 
 def has_available_capacity(
     db: Session,
@@ -371,6 +344,7 @@ def create_boarding_request(
     student_id: int,
     trip_id: int,
     boarding_station_id: int | None = None,
+    alighting_station_id: int | None = None,
     is_standing: bool = False,
     requires_driver_approval: bool = False,
 ) -> BoardingRequest:
@@ -388,6 +362,38 @@ def create_boarding_request(
         trip=trip,
         station_id=boarding_station_id,
     )
+    if alighting_station_id is not None:
+        validate_station_for_trip(
+            db,
+            trip,
+            alighting_station_id,
+            "ایستگاه پیاده‌شدن",
+        )
+    if alighting_station_id is not None:
+        from app.models.route_station import RouteStation
+        rows = (
+            db.query(RouteStation.station_id, RouteStation.stop_order)
+            .filter(RouteStation.route_id == trip.service.route_id)
+            .all()
+        )
+        orders = {station_id: order for station_id, order in rows}
+        if len(orders) < 2:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="برای مسیر سفر، ترتیب ایستگاه‌ها کامل نیست.",
+            )
+        first_order = min(orders.values())
+        start_order = (
+            orders.get(boarding_station_id, first_order)
+            if boarding_station_id is not None
+            else first_order
+        )
+        end_order = orders.get(alighting_station_id)
+        if end_order is None or start_order >= end_order:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="ایستگاه پیاده‌شدن باید بعد از ایستگاه سوارشدن باشد.",
+            )
 
     passenger = get_active_trip_passenger(
         db,
@@ -430,6 +436,7 @@ def create_boarding_request(
             trip_id=trip.id,
             student_id=student.id,
             boarding_station_id=boarding_station_id,
+            alighting_station_id=alighting_station_id,
             is_standing=is_standing,
             requires_driver_approval=True,
             status=PENDING_STATUS,
@@ -494,6 +501,8 @@ def create_boarding_request(
         db,
         trip=trip,
         requested_is_standing=is_standing,
+        boarding_station_id=boarding_station_id,
+        alighting_station_id=alighting_station_id,
     )
 
     if boarding_mode is not None:
@@ -504,6 +513,7 @@ def create_boarding_request(
             boarding_method="automatic_request",
             is_standing=boarding_mode,
             boarding_station_id=boarding_station_id,
+            alighting_station_id=alighting_station_id,
             commit=False,
         )
 
@@ -511,6 +521,7 @@ def create_boarding_request(
             trip_id=trip.id,
             student_id=student.id,
             boarding_station_id=boarding_station_id,
+            alighting_station_id=alighting_station_id,
             is_standing=boarded_passenger.is_standing,
             requires_driver_approval=False,
             status=APPROVED_STATUS,
@@ -550,6 +561,7 @@ def create_boarding_request(
         trip_id=trip.id,
         student_id=student.id,
         boarding_station_id=boarding_station_id,
+        alighting_station_id=alighting_station_id,
         is_standing=is_standing,
         requires_driver_approval=False,
         status=PENDING_STATUS,
@@ -677,6 +689,8 @@ def approve_boarding_request(
         db,
         trip=trip,
         requested_is_standing=request.is_standing,
+        boarding_station_id=request.boarding_station_id,
+        alighting_station_id=request.alighting_station_id,
     )
 
     if boarding_mode is None:
@@ -692,6 +706,7 @@ def approve_boarding_request(
         boarding_method="driver_approved",
         is_standing=boarding_mode,
         boarding_station_id=request.boarding_station_id,
+        alighting_station_id=request.alighting_station_id,
         commit=False,
     )
 

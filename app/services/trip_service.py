@@ -5,6 +5,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.trip import Trip
+from app.services.trip_route_snapshot_service import create_trip_route_snapshot
 from app.models.service import Service
 from app.models.schedule import Schedule
 from app.models.driver import Driver
@@ -1538,6 +1539,12 @@ def update_trip_status(
         current_status=trip.status,
         new_status=new_status,
     )
+
+    if new_status == "in_progress":
+        create_trip_route_snapshot(
+            db,
+            trip=trip,
+        )
 
     apply_status_transition(
         trip=trip,
