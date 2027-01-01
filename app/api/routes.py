@@ -565,13 +565,13 @@ def update_route_geometry(
     geometry["design_mode"] = geometry_data.design_mode or (route.geometry or {}).get("design_mode", "road")
     if len(ordered) < 2:
         raise HTTPException(status_code=400, detail="حداقل دو ایستگاه لازم است")
-    endpoints = {ordered[0].id, ordered[-1].id}
+    route_station_ids = {station.id for station in ordered}
     if geometry_data.station_overrides is None:
-        overrides = {id_: point for id_, point in station_overrides(route.geometry).items() if id_ in endpoints}
+        overrides = {id_: point for id_, point in station_overrides(route.geometry).items() if id_ in route_station_ids}
     else:
         overrides = {point.station_id: point.model_dump() for point in geometry_data.station_overrides}
-        if len(overrides) != len(geometry_data.station_overrides) or not set(overrides).issubset(endpoints):
-            raise HTTPException(status_code=400, detail="موقعیت اختصاصی فقط برای ابتدا و انتهای مسیر مجاز است")
+        if len(overrides) != len(geometry_data.station_overrides) or not set(overrides).issubset(route_station_ids):
+            raise HTTPException(status_code=400, detail="موقعیت اختصاصی باید متعلق به ایستگاه‌های همین مسیر باشد")
     positions = station_positions(route_segments(geometry), [effective_station(s, overrides) for s in ordered])
     if len(ordered) < 2 or any(p is None or p[0] > 100 for p in positions):
         raise HTTPException(status_code=400, detail="حداقل دو ایستگاه دارای مختصات نزدیک مسیر لازم است")
