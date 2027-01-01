@@ -98,6 +98,8 @@ class Trip(Base):
     )
 
     # نسخه ثابت مسیر در زمان شروع سفر؛ تغییرات بعدی Route روی این سفر اثر ندارد.
+    route_monitor_state = Column(JSON, nullable=True)
+
     route_snapshot = Column(
         JSON,
         nullable=True,
@@ -144,6 +146,10 @@ class Trip(Base):
     vehicle = relationship(
         "Vehicle",
     )
+
+    @property
+    def vehicle_plate(self):
+        return self.vehicle.plate_number if self.vehicle is not None else None
 
     assignments = relationship(
         "TripAssignment",

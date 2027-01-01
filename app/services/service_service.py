@@ -433,6 +433,8 @@ def update_service(
         db,
         service_id,
     )
+    from app.services.resource_archive_service import require_not_archived
+    require_not_archived(service)
 
     if service.university_id != university_id:
         raise HTTPException(
@@ -464,6 +466,9 @@ def update_service(
         service_id=service.id,
     )
 
+    if service.route_id != route_id:
+        from app.services.resource_archive_service import freeze_route_history
+        freeze_route_history(db, service.route_id)
     service.route_id = route_id
     service.contract_id = contract_id
     service.name = name
@@ -502,6 +507,8 @@ def update_service_status(
         db,
         service_id,
     )
+    from app.services.resource_archive_service import require_not_archived
+    require_not_archived(service)
 
     if is_active:
         validate_service_data(

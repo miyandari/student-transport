@@ -1,3 +1,4 @@
+from sqlalchemy import DateTime
 from sqlalchemy import (
     Column,
     Integer,
@@ -54,6 +55,8 @@ class Route(Base):
     geometry = Column(JSON, nullable=True)
 
     geometry_version = Column(Integer, nullable=False, default=0)
+
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
 
     is_active = Column(
         Boolean,

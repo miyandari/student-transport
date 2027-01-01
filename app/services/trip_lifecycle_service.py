@@ -24,51 +24,11 @@ LOW_USAGE_MIN_COMPLETED_TRIPS = 5
 LOW_USAGE_THRESHOLD_PERCENT = 30
 
 
-def get_trip_final_station(
-    db: Session,
-    *,
-    trip_id: int,
-):
-    trip = (
-        db.query(Trip)
-        .filter(Trip.id == trip_id)
-        .first()
-    )
-
-    if trip is None:
-        return None
-
-    if trip.service is None:
-        return None
-
-    route_id = trip.service.route_id
-
-    final_route_station = (
-        db.query(RouteStation)
-        .filter(
-            RouteStation.route_id == route_id,
-        )
-        .order_by(
-            RouteStation.stop_order.desc(),
-        )
-        .first()
-    )
-
-    if final_route_station is None:
-        return None
-
-    station = (
-        db.query(Station)
-        .filter(
-            Station.id == final_route_station.station_id,
-        )
-        .first()
-    )
-
-    if station is None:
-        return None
-
-    return final_route_station, station
+def get_trip_final_station(db: Session, *, trip_id: int):
+    from app.services.trip_route_snapshot_service import get_effective_stations
+    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    stops = get_effective_stations(db, trip) if trip else []
+    return stops[-1] if stops else None
 
 
 def is_at_final_station(
@@ -88,6 +48,13 @@ def is_at_final_station(
         return False
 
     _, station = result
+    from app.models.station_event import StationEvent
+    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    if trip and trip.route_snapshot and trip.route_snapshot.get("geometry"):
+        arrived = (db.query(StationEvent).filter(StationEvent.trip_id == trip_id,
+            StationEvent.station_id == station.id, StationEvent.event_type == "arrived").first())
+        if arrived is None:
+            return False
 
     distance = calculate_distance_meters(
         latitude,
@@ -102,130 +69,38 @@ def is_at_final_station(
     )
 
 
-def process_trip_no_shows(
-    db: Session,
-    *,
-    trip: Trip,
-) -> list[Student]:
-    """
-    برای رزروهای فعال که دانشجو در سفر سوار نشده است،
-    جریمه No-Show ثبت می‌کند.
-
-    رزرو لغوشده و رزروهای صف انتظار مشمول No-Show نیستند.
-    برای جلوگیری از جریمه تکراری، AuditLog بررسی می‌شود.
-    """
-
-    reservations = (
-        db.query(Reservation)
-        .filter(
-            Reservation.trip_id == trip.id,
-            Reservation.status == "active",
-        )
-        .all()
-    )
-
-    penalized_students: list[Student] = []
-
+def process_trip_no_shows(db: Session, *, trip: Trip) -> list[Student]:
+    """Queue unverified reservations for review. Missing scans or GPS are not proof of absence."""
+    from app.models.trip_attendance import TripAttendance
+    reservations = db.query(Reservation).filter(
+        Reservation.trip_id == trip.id, Reservation.status == "active").all()
     for reservation in reservations:
-        passenger = (
-            db.query(TripPassenger)
-            .filter(
-                TripPassenger.trip_id == trip.id,
-                TripPassenger.student_id == reservation.student_id,
-                TripPassenger.boarding_time.is_not(None),
-            )
-            .first()
-        )
-
-        if passenger is not None:
+        boarded = db.query(TripPassenger).filter(
+            TripPassenger.trip_id == trip.id, TripPassenger.student_id == reservation.student_id,
+            TripPassenger.boarding_time.isnot(None)).first()
+        if boarded:
             continue
-
-        already_penalized = (
-            db.query(AuditLog)
-            .filter(
-                AuditLog.action == "no_show_penalty",
-                AuditLog.entity_type == "reservation",
-                AuditLog.entity_id == reservation.id,
-            )
-            .first()
-        )
-
-        if already_penalized is not None:
+        item = db.query(TripAttendance).filter_by(trip_id=trip.id, student_id=reservation.student_id).first()
+        if item and item.status == "likely_present":
+            passenger = db.query(TripPassenger).filter_by(trip_id=trip.id, student_id=reservation.student_id).first()
+            if passenger is None:
+                passenger = TripPassenger(trip_id=trip.id, student_id=reservation.student_id, is_standing=bool(reservation.is_standing))
+                db.add(passenger)
+            passenger.boarding_time = item.first_match_at
+            passenger.boarding_station_id = reservation.station_id
+            passenger.boarding_method = "proximity_inferred"
+            item.consent = False
             continue
-
-        student = (
-            db.query(Student)
-            .filter(
-                Student.id == reservation.student_id,
-            )
-            .first()
-        )
-
-        if student is None:
-            continue
-
-        old_no_show_count = student.no_show_count
-        old_negative_score = student.negative_score
-
-        register_no_show(
-            db,
-            student=student,
-        )
-
-        db.add(
-            AuditLog(
-                university_id=trip.university_id,
-                action="no_show_penalty",
-                entity_type="reservation",
-                entity_id=reservation.id,
-                description=(
-                    "به‌دلیل عدم سوارشدن دانشجو پس از پایان سفر، "
-                    "جریمه No-Show ثبت شد."
-                ),
-                old_values={
-                    "no_show_count": old_no_show_count,
-                    "negative_score": old_negative_score,
-                },
-                new_values={
-                    "no_show_count": student.no_show_count,
-                    "negative_score": student.negative_score,
-                    "blocked_until": (
-                        student.blocked_until.isoformat()
-                        if student.blocked_until is not None
-                        else None
-                    ),
-                },
-            )
-        )
-
-        penalized_students.append(student)
-
+        if item is None:
+            item = TripAttendance(trip_id=trip.id, student_id=reservation.student_id,
+                                  reservation_id=reservation.id, status="needs_review",
+                                  consent=False, sample_count=0)
+            db.add(item)
+        elif item.status == "observing":
+            item.status = "needs_review"
+        item.consent = False
     db.flush()
-
-    for student in penalized_students:
-        create_notification_for_student(
-            db,
-            student_id=student.id,
-            university_id=trip.university_id,
-            notification_type="no_show_penalty",
-            title="ثبت عدم حضور در سرویس",
-            message=(
-                "به‌دلیل ثبت رزرو و عدم سوارشدن در سرویس، "
-                "امتیاز منفی برای شما ثبت شد."
-            ),
-            data={
-                "trip_id": trip.id,
-                "no_show_count": student.no_show_count,
-                "negative_score": student.negative_score,
-                "blocked_until": (
-                    student.blocked_until.isoformat()
-                    if student.blocked_until is not None
-                    else None
-                ),
-            },
-        )
-
-    return penalized_students
+    return []
 
 
 def cancel_pending_boarding_requests(

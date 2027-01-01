@@ -323,38 +323,10 @@ def calculate_eta_seconds(
 # دریافت ایستگاه‌های مسیر
 # -----------------------------
 
-def get_route_stations(
-    db: Session,
-    trip: Trip,
-) -> list[tuple[RouteStation, Station]]:
-    if trip.service is None:
-        return []
+def get_route_stations(db: Session, trip: Trip):
+    from app.services.trip_route_snapshot_service import get_effective_stations
+    return get_effective_stations(db, trip)
 
-    return (
-        db.query(
-            RouteStation,
-            Station,
-        )
-        .join(
-            Station,
-            Station.id
-            == RouteStation.station_id,
-        )
-        .filter(
-            RouteStation.route_id
-            == trip.service.route_id,
-            Station.is_active.is_(True),
-        )
-        .order_by(
-            RouteStation.stop_order.asc()
-        )
-        .all()
-    )
-
-
-# -----------------------------
-# خلاصه ایستگاه
-# -----------------------------
 
 def _station_summary(
     item: dict | None,
@@ -379,7 +351,61 @@ def _station_summary(
 # تشخیص پیشرفت مسیر
 # -----------------------------
 
-def calculate_route_progress(
+def calculate_route_progress(db: Session, trip: Trip, latest_location: VehicleLocation) -> dict:
+    from app.services.route_geometry import route_segments, project, station_positions
+    from app.services.trip_route_snapshot_service import get_trip_route_snapshot
+    from app.models.station_event import StationEvent
+
+    snapshot, _ = get_trip_route_snapshot(db, trip=trip)
+    segments = route_segments((snapshot or {}).get("geometry"))
+    stops = get_route_stations(db, trip)
+    if not segments or not stops:
+        return _legacy_calculate_route_progress(db, trip, latest_location)
+    positions = station_positions(segments, [s for _, s in stops])
+    departed = (db.query(StationEvent)
+        .filter(StationEvent.trip_id == trip.id, StationEvent.event_type == "departed")
+        .order_by(StationEvent.recorded_at.desc()).first())
+    minimum = 0.0
+    if departed:
+        for (_, station), position in zip(stops, positions):
+            if station.id == departed.station_id and position:
+                minimum = position[1]
+                break
+    matched = project(segments, latest_location.latitude, latest_location.longitude, minimum)
+    if not matched:
+        return _legacy_calculate_route_progress(db, trip, latest_location)
+    off_distance, along = matched
+    previous = None
+    upcoming = None
+    passed_departure = departed is None
+    for (stop, station), position in zip(stops, positions):
+        if position is None:
+            continue
+        item = {"route_station": stop, "station": station,
+                "distance": calculate_distance_meters(latest_location.latitude, latest_location.longitude,
+                                                      station.latitude, station.longitude)}
+        if departed is not None and not passed_departure:
+            if station.id == departed.station_id:
+                previous = item
+                passed_departure = True
+            continue
+        if departed is not None and station.id == departed.station_id:
+            continue
+        upcoming = item
+        break
+    total = segments[-1][5] + segments[-1][4]
+    return {
+        "previous_station": _station_summary(previous),
+        "next_station": _station_summary(upcoming),
+        "route_progress_percent": round(min(100, max(0, along / total * 100)), 1),
+        "route_progress_status": "off_route" if off_distance > 80 else ("after_last_station" if upcoming is None else "between_stations"),
+        "distance_from_route_meters": round(off_distance, 1),
+        "distance_along_route_meters": round(along, 1),
+        "route_length_meters": round(total, 1),
+    }
+
+
+def _legacy_calculate_route_progress(
     db: Session,
     trip: Trip,
     latest_location: VehicleLocation,
@@ -661,6 +687,8 @@ def _calculate_upcoming_station_eta(
     vehicle_latitude: float,
     vehicle_longitude: float,
     first_eta_seconds: int | None,
+    along_positions=None,
+    vehicle_along=None,
 ) -> list[dict]:
     upcoming_stations = []
 
@@ -701,6 +729,9 @@ def _calculate_upcoming_station_eta(
                 )
             )
 
+            if along_positions and along_positions[index] and along_positions[index - 1]:
+                segment_distance = max(0, along_positions[index][1] - along_positions[index - 1][1])
+
             segment_eta = (
                 calculate_eta_seconds(
                     segment_distance,
@@ -723,6 +754,9 @@ def _calculate_upcoming_station_eta(
                 station.longitude,
             )
         )
+
+        if along_positions and vehicle_along is not None and along_positions[index]:
+            distance_from_vehicle = max(0, along_positions[index][1] - vehicle_along)
 
         station_bearing = calculate_bearing(
             vehicle_latitude,
@@ -922,6 +956,16 @@ def get_next_station(
         )
     )
 
+    # Prefer remaining distance along the approved route to straight-line distance.
+    from app.services.route_geometry import route_segments, station_positions
+    from app.services.trip_route_snapshot_service import get_trip_route_snapshot
+    snapshot, _ = get_trip_route_snapshot(db, trip=trip)
+    segments = route_segments((snapshot or {}).get("geometry"))
+    positions = station_positions(segments, [s for _, s in route_stations]) if segments else []
+    along = route_progress.get("distance_along_route_meters")
+    if along is not None and next_station_index < len(positions) and positions[next_station_index]:
+        distance_to_next_station = max(0, positions[next_station_index][1] - along)
+
     station_bearing = calculate_bearing(
         latest_location.latitude,
         latest_location.longitude,
@@ -957,6 +1001,15 @@ def get_next_station(
             <= MAX_HEADING_DEVIATION
         )
 
+    if segments and along is not None and latest_location.heading is not None and is_valid_speed(latest_location.speed):
+        from math import atan2, degrees
+        for _, _, dx, dy, length, start, _, _ in segments:
+            if start + length >= along:
+                tangent = degrees(atan2(dx, dy)) % 360
+                heading_difference = calculate_heading_difference(latest_location.heading, tangent)
+                heading_is_valid = heading_difference <= MAX_HEADING_DEVIATION
+                break
+
     # -----------------------------
     # ETA ایستگاه بعدی
     # -----------------------------
@@ -969,6 +1022,7 @@ def get_next_station(
         and effective_speed is not None
         and effective_speed > 0
         and heading_is_valid
+        and route_progress["route_progress_status"] != "off_route"
     ):
         next_station_eta = (
             calculate_eta_seconds(
@@ -995,6 +1049,8 @@ def get_next_station(
                 latest_location.longitude,
             first_eta_seconds=
                 next_station_eta,
+            along_positions=positions,
+            vehicle_along=along,
         )
     )
 
@@ -1093,6 +1149,8 @@ def get_next_station(
             ],
         "next_station":
             next_station_data,
+        "distance_from_route_meters": route_progress.get("distance_from_route_meters"),
+        "distance_along_route_meters": route_progress.get("distance_along_route_meters"),
         "route_progress_percent":
             route_progress[
                 "route_progress_percent"

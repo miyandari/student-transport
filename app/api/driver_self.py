@@ -168,9 +168,11 @@ class LocationBatch(BaseModel):
 class LocationBatchResult(BaseModel):
     accepted: int
     rejected: int
+    accepted_indices: list[int] = Field(default_factory=list)
     # false یعنی سفر دیگر در حالت ثبت موقعیت نیست؛ اپ باید ارسال را متوقف کند.
     trip_active: bool
     last_error: str | None = None
+    route_monitor_state: dict | None = None
 
 
 class BreakdownBody(BaseModel):
@@ -235,25 +237,17 @@ def own_trip(db: Session, driver: Driver, trip_id: int) -> Trip:
 
 
 def _stops(db: Session, trip: Trip) -> list[StopOut]:
-    if trip.service is None:
-        return []
-    rows = (
-        db.query(RouteStation, Station)
-        .join(Station, Station.id == RouteStation.station_id)
-        .filter(RouteStation.route_id == trip.service.route_id)
-        .order_by(RouteStation.stop_order.asc())
-        .all()
-    )
+    from app.services.trip_route_snapshot_service import get_effective_stations
     return [
         StopOut(
-            station_id=st.id,
-            name=st.name,
-            latitude=st.latitude,
-            longitude=st.longitude,
-            stop_order=rs.stop_order,
-            minutes_from_start=rs.estimated_minutes_from_start,
+            station_id=station.id,
+            name=station.name,
+            latitude=station.latitude,
+            longitude=station.longitude,
+            stop_order=stop.stop_order,
+            minutes_from_start=stop.estimated_minutes_from_start,
         )
-        for rs, st in rows
+        for stop, station in get_effective_stations(db, trip)
     ]
 
 
@@ -587,8 +581,9 @@ async def driver_locations(
         )
 
     accepted = 0
+    accepted_indices = []
     last_error: str | None = None
-    for point in sorted(body.points, key=lambda p: p.recorded_at):
+    for index, point in sorted(enumerate(body.points), key=lambda pair: pair[1].recorded_at):
         try:
             await create_vehicle_location(
                 db,
@@ -602,15 +597,18 @@ async def driver_locations(
                 driver_id=driver.id,
             )
             accepted += 1
+            accepted_indices.append(index)
         except HTTPException as e:
             db.rollback()
             last_error = str(e.detail)
 
     return LocationBatchResult(
         accepted=accepted,
+        accepted_indices=accepted_indices,
         rejected=len(body.points) - accepted,
         trip_active=True,
         last_error=last_error,
+        route_monitor_state=trip.route_monitor_state,
     )
 
 
@@ -735,3 +733,36 @@ def driver_breakdown(
         notified_students=len(student_users),
         notified_managers=len(managers),
     )
+
+
+@router.post("/trips/{trip_id}/locations/history", response_model=LocationBatchResult)
+def driver_location_history(trip_id: int, body: LocationBatch,
+                            db: Session = Depends(get_db),
+                            ctx: tuple[User, Driver] = Depends(current_driver)):
+    """Store delayed fixes without broadcasting them as live positions."""
+    from app.models.vehicle_location import VehicleLocation
+    _, driver = ctx
+    trip = own_trip(db, driver, trip_id)
+    if len(body.points) > MAX_POINTS_PER_BATCH:
+        raise HTTPException(status_code=400, detail="تعداد نقاط بیش از حد مجاز است")
+    if trip.status != "completed" or not trip.vehicle_id or not trip.actual_departure_time or not trip.actual_arrival_time:
+        return LocationBatchResult(accepted=0, rejected=len(body.points), trip_active=False)
+    def utc(t):
+        return t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t.astimezone(timezone.utc)
+    start = min(utc(trip.actual_departure_time), utc(trip.planned_departure_time))
+    end = utc(trip.actual_arrival_time)
+    accepted = []
+    for index, point in sorted(enumerate(body.points), key=lambda pair: pair[1].recorded_at):
+        stamp = utc(point.recorded_at)
+        if not start <= stamp <= end:
+            continue
+        existing = db.query(VehicleLocation).filter_by(trip_id=trip.id, recorded_at=stamp).first()
+        if not existing:
+            db.add(VehicleLocation(trip_id=trip.id, vehicle_id=trip.vehicle_id, latitude=point.latitude,
+                                   longitude=point.longitude, speed=point.speed, heading=point.heading,
+                                   recorded_at=stamp))
+            db.flush()
+        accepted.append(index)
+    db.commit()
+    return LocationBatchResult(accepted=len(accepted), rejected=len(body.points)-len(accepted),
+                               accepted_indices=accepted, trip_active=False)

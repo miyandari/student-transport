@@ -1,3 +1,4 @@
+from datetime import datetime
 from pydantic import BaseModel, Field
 
 
@@ -39,6 +40,7 @@ class StationResponse(BaseModel):
     latitude: float | None
     longitude: float | None
 
+    deleted_at: datetime | None = None
     is_active: bool
 
     class Config:

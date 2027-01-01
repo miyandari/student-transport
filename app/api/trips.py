@@ -2,7 +2,7 @@ from pydantic import BaseModel, Field
 from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
 
@@ -995,7 +995,7 @@ def get_trips(
             "شناسه دانشگاه",
         )
 
-    query = db.query(Trip)
+    query = db.query(Trip).options(joinedload(Trip.vehicle))
 
     if current_user.role == Roles.SUPER_ADMIN:
 
@@ -1334,3 +1334,87 @@ def get_trip_next_station(
         db=db,
         trip_id=trip_id,
     )
+
+# Attendance review is separate from proximity evidence and legacy QR boarding.
+def _attendance_manager(db, user, trip_id):
+    if user.role not in TRIP_MANAGEMENT_ROLES:
+        raise HTTPException(status_code=403, detail="دسترسی مجاز نیست")
+    trip = _get_trip(db, trip_id)
+    check_university_access(current_user=user, university_id=trip.university_id)
+    return trip
+
+
+@router.get("/{trip_id}/attendance")
+def list_trip_attendance(trip_id: int, db: Session = Depends(get_db),
+                         user: User = Depends(get_current_user)):
+    from app.models.trip_attendance import TripAttendance
+    from app.models.student import Student
+    _attendance_manager(db, user, trip_id)
+    rows = (db.query(TripAttendance, Student).join(Student, Student.id == TripAttendance.student_id)
+            .filter(TripAttendance.trip_id == trip_id).all())
+    return [{"id": a.id, "student_id": s.id, "student_name": f"{s.first_name} {s.last_name}",
+             "student_number": s.student_number, "status": a.status, "sample_count": a.sample_count,
+             "first_match_at": a.first_match_at, "last_match_at": a.last_match_at}
+            for a, s in rows]
+
+
+class AttendanceReview(BaseModel):
+    decision: str = Field(pattern="^(confirmed|absent)$")
+
+
+@router.patch("/{trip_id}/attendance/{attendance_id}")
+def review_trip_attendance(trip_id: int, attendance_id: int, body: AttendanceReview,
+                           db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    from datetime import datetime, timezone
+    from app.models.trip_attendance import TripAttendance
+    from app.models.trip_passenger import TripPassenger
+    from app.models.reservation import Reservation
+    from app.models.student import Student
+    from app.models.audit_log import AuditLog
+    from app.services.student_penalty_service import register_no_show
+    trip = _attendance_manager(db, user, trip_id)
+    if trip.status != "completed":
+        raise HTTPException(status_code=400, detail="بررسی نهایی پس از پایان سفر انجام می‌شود")
+    item = (db.query(TripAttendance).filter_by(id=attendance_id, trip_id=trip_id)
+            .with_for_update().first())
+    if not item:
+        raise HTTPException(status_code=404, detail="حضور پیدا نشد")
+    if item.status in {"confirmed", "absent"}:
+        if item.status == body.decision:
+            return {"status": item.status}
+        raise HTTPException(status_code=409, detail="حضور قبلاً نهایی شده است")
+    passenger = db.query(TripPassenger).filter_by(trip_id=trip_id, student_id=item.student_id).first()
+    if passenger and passenger.boarding_time and body.decision == "absent":
+        if passenger.boarding_method != "proximity_inferred":
+            raise HTTPException(status_code=409, detail="سوارشدن قبلاً ثبت شده است")
+        passenger.boarding_time = None
+        passenger.boarding_method = "review_absent"
+    now = datetime.now(timezone.utc)
+    reservation = db.query(Reservation).filter_by(id=item.reservation_id).first()
+    if body.decision == "confirmed":
+        if not passenger:
+            passenger = TripPassenger(trip_id=trip_id, student_id=item.student_id,
+                                      boarding_method="admin_review",
+                                      is_standing=bool(reservation and reservation.is_standing))
+            db.add(passenger)
+        passenger.boarding_time = passenger.boarding_time or item.first_match_at or trip.actual_departure_time or now
+        passenger.boarding_station_id = passenger.boarding_station_id or (reservation.station_id if reservation else None)
+        passenger.boarding_method = "admin_review"
+    else:
+        student = db.query(Student).filter_by(id=item.student_id).with_for_update().first()
+        if not student:
+            raise HTTPException(status_code=404, detail="دانشجو پیدا نشد")
+        prior = db.query(AuditLog).filter_by(action="no_show_penalty", entity_type="reservation",
+                                           entity_id=item.reservation_id).first()
+        if not prior:
+            old = {"no_show_count": student.no_show_count, "negative_score": student.negative_score}
+            register_no_show(db, student=student)
+            db.add(AuditLog(university_id=trip.university_id, action="no_show_penalty",
+                            entity_type="reservation", entity_id=item.reservation_id,
+                            description="غیبت با بررسی مدیر تأیید شد.", old_values=old,
+                            new_values={"no_show_count": student.no_show_count, "negative_score": student.negative_score}))
+    item.status = body.decision
+    item.consent = False
+    item.reviewed_at = now
+    db.commit()
+    return {"status": item.status}

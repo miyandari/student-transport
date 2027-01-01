@@ -33,8 +33,8 @@ from app.api.finance_reports import router as finance_reports_router
 
 
 app = FastAPI(
-    title="سامانه مدیریت سرویس ایاب و ذهاب دانشجویی",
-    description="Backend سامانه مدیریت سرویس ایاب و ذهاب دانشجویان",
+    title="هم‌مسیر",
+    description="همراه شما در مسیر دانشگاه — سامانه مدیریت ایاب‌وذهاب دانشجویی",
     version="1.0.0",
 )
 

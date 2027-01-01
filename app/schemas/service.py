@@ -1,3 +1,4 @@
+from datetime import datetime
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -54,6 +55,7 @@ class ServiceResponse(BaseModel):
     code: str
     service_type: str
     gender_restriction: str
+    deleted_at: datetime | None = None
     is_active: bool
 
     class Config:

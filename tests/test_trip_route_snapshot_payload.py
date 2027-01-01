@@ -56,3 +56,22 @@ def test_build_route_snapshot_payload_preserves_order_and_route_data():
     assert payload["geometry"] == route.geometry
     assert [item["station_id"] for item in payload["stations"]] == [201, 202]
     assert payload["stations"][0]["stop_order"] == 1
+
+def test_route_local_endpoint_does_not_change_shared_station():
+    station = SimpleNamespace(id=201, name="ایستگاه", address=None,
+                              latitude=35.7, longitude=51.4)
+    stop = SimpleNamespace(id=31, station=station, stop_order=1,
+                           estimated_minutes_from_start=0, stop_duration_seconds=20)
+    route = SimpleNamespace(id=12, name="مسیر", direction="outbound", geometry_version=1,
+                            geometry={"type": "LineString", "coordinates": [[51.41, 35.71], [51.5, 35.8]],
+                                      "station_overrides": [{"station_id": 201, "lat": 35.71, "lng": 51.41}]})
+    payload = build_route_snapshot_payload(route, [stop])
+    assert payload["stations"][0]["latitude"] == 35.71
+    assert payload["stations"][0]["longitude"] == 51.41
+    assert station.latitude == 35.7
+    assert station.longitude == 51.4
+
+    route.geometry["station_overrides"] = []
+    default = build_route_snapshot_payload(route, [stop])
+    assert default["stations"][0]["latitude"] == 35.7
+    assert payload["stations"][0]["latitude"] == 35.71

@@ -570,3 +570,15 @@ def update_service_status_endpoint(
         service_id=service_id,
         is_active=is_active,
     )
+
+@router.delete("/{service_id}", response_model=ServiceResponse)
+def archive_service(service_id: int, db: Session = Depends(get_db),
+                    current_user: User = Depends(get_current_user)):
+    from app.services.resource_archive_service import archive_resource
+    check_management_role(current_user)
+    service = get_service(db, service_id)
+    if current_user.role == Roles.COMPANY_ADMIN:
+        check_company_service_access(db, current_user, service)
+    else:
+        check_university_access(current_user=current_user, university_id=service.university_id)
+    return archive_resource(db, service)

@@ -1,3 +1,4 @@
+from datetime import datetime
 from pydantic import BaseModel, Field
 
 
@@ -34,6 +35,7 @@ class RouteResponse(BaseModel):
     code: str
     direction: str
     description: str | None
+    deleted_at: datetime | None = None
     is_active: bool
     geometry: dict | None = None
     geometry_version: int = 0

@@ -309,6 +309,8 @@ class TripAssignmentUpdate(BaseModel):
 
 
 class TripResponse(BaseModel):
+    vehicle_plate: str | None = None
+    route_monitor_state: dict | None = None
     id: int
     university_id: int
     service_id: int

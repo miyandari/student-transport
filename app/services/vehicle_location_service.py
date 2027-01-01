@@ -474,6 +474,16 @@ async def create_vehicle_location(
     db.commit()
     db.refresh(location)
 
+    from app.services.route_monitor import update_route_monitor
+    try:
+        route_event = update_route_monitor(db, trip, location)
+        if route_event:
+            await connection_manager.send_to_trip(trip.id, {"type": route_event, "trip_id": trip.id})
+    except Exception:
+        db.rollback()
+        import logging
+        logging.getLogger(__name__).exception("Route monitoring failed")
+
     # ---------------------------------------------------------
     # 7. ارسال موقعیت جدید به WebSocket
     # ---------------------------------------------------------

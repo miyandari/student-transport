@@ -1,3 +1,4 @@
+from sqlalchemy import DateTime
 from sqlalchemy import (
     Column,
     Integer,
@@ -65,6 +66,8 @@ class Service(Base):
         default="mixed",
         index=True,
     )
+
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
 
     is_active = Column(
         Boolean,

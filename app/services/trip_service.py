@@ -1541,10 +1541,12 @@ def update_trip_status(
     )
 
     if new_status == "in_progress":
+        from app.services.trip_route_snapshot_service import validate_trip_route_design
         create_trip_route_snapshot(
             db,
             trip=trip,
         )
+        validate_trip_route_design(db, trip)
 
     apply_status_transition(
         trip=trip,

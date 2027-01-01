@@ -519,6 +519,8 @@ def update_station(
         current_user,
         station.university_id,
     )
+    from app.services.resource_archive_service import require_not_archived
+    require_not_archived(station)
 
     if (
         station_data.university_id
@@ -535,6 +537,8 @@ def update_station(
         current_station_id=station.id,
     )
 
+    from app.services.resource_archive_service import freeze_station_history
+    freeze_station_history(db, station.id)
     station.name = name
     station.address = address
     station.latitude = station_data.latitude
@@ -549,3 +553,14 @@ def update_station(
         raise
 
     return station
+
+@router.delete("/{station_id}", response_model=StationResponse)
+def archive_station(station_id: int, db: Session = Depends(get_db),
+                    current_user: User = Depends(get_current_user)):
+    from app.services.resource_archive_service import archive_resource
+    check_management_role(current_user)
+    station = db.query(Station).filter(Station.id == station_id).first()
+    if not station:
+        raise HTTPException(status_code=404, detail="ایستگاه پیدا نشد")
+    check_university_access(current_user, station.university_id)
+    return archive_resource(db, station)

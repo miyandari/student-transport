@@ -62,38 +62,10 @@ def get_latest_locations(
     )
 
 
-def get_route_stations(
-    db: Session,
-    *,
-    trip_id: int,
-) -> list[tuple[RouteStation, Station]]:
-    trip = (
-        db.query(Trip)
-        .filter(Trip.id == trip_id)
-        .first()
-    )
-
-    if trip is None:
-        return []
-
-    rows = (
-        db.query(RouteStation, Station)
-        .join(
-            Station,
-            Station.id == RouteStation.station_id,
-        )
-        .filter(
-            RouteStation.route_id == trip.service.route_id,
-            Station.university_id == trip.university_id,
-            Station.is_active.is_(True),
-        )
-        .order_by(
-            RouteStation.stop_order.asc(),
-        )
-        .all()
-    )
-
-    return rows
+def get_route_stations(db: Session, *, trip_id: int):
+    from app.services.trip_route_snapshot_service import get_effective_stations
+    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    return get_effective_stations(db, trip) if trip else []
 
 
 def save_station_event(
@@ -123,151 +95,55 @@ def save_station_event(
     return event
 
 
-def detect_station_event(
-    db: Session,
-    *,
-    trip_id: int,
-):
-    locations = get_latest_locations(
-        db,
-        trip_id=trip_id,
-        limit=2,
-    )
-
-    if len(locations) < 2:
+def detect_station_event(db: Session, *, trip_id: int):
+    locations = get_latest_locations(db, trip_id=trip_id, limit=2)
+    stops = get_route_stations(db, trip_id=trip_id)
+    if not locations or not stops:
         return None
-
     latest = locations[0]
-    previous = locations[1]
-
-    route_stations = get_route_stations(
-        db,
-        trip_id=trip_id,
-    )
-
-    if not route_stations:
+    previous = locations[1] if len(locations) > 1 else None
+    events = get_station_events(db, trip_id=trip_id)
+    last_by_station = {}
+    for event in events:
+        last_by_station[event.station_id] = event.event_type
+    # Only the next stop in the declared order may generate an event.
+    pair = next(((rs, st) for rs, st in stops if last_by_station.get(st.id) != "departed"), None)
+    if pair is None:
         return None
-
-    nearest_station = None
-    nearest_route_station = None
-    nearest_distance = None
-
-    for route_station, station in route_stations:
-        distance = calculate_distance_meters(
-            latest.latitude,
-            latest.longitude,
-            station.latitude,
-            station.longitude,
-        )
-
-        if nearest_distance is None or distance < nearest_distance:
-            nearest_distance = distance
-            nearest_station = station
-            nearest_route_station = route_station
-
-    if (
-        nearest_station is None
-        or nearest_route_station is None
-        or nearest_distance is None
-    ):
-        return None
-
-    previous_distance = calculate_distance_meters(
-        previous.latitude,
-        previous.longitude,
-        nearest_station.latitude,
-        nearest_station.longitude,
-    )
-
-    current_speed = float(
-        latest.speed
-        if latest.speed is not None
-        else 0
-    )
-
+    route_station, station = pair
+    distance = calculate_distance_meters(latest.latitude, latest.longitude, station.latitude, station.longitude)
+    previous_distance = (calculate_distance_meters(previous.latitude, previous.longitude,
+        station.latitude, station.longitude) if previous else None)
+    speed = latest.speed
+    last = last_by_station.get(station.id)
     event_type = None
-
-    # تشخیص ورود به ایستگاه
-    if (
-        previous_distance > STATION_ARRIVAL_DISTANCE_METERS
-        and nearest_distance <= STATION_ARRIVAL_DISTANCE_METERS
-        and current_speed < STATION_STOP_SPEED_KMH
-    ):
+    if last is None and distance <= STATION_ARRIVAL_DISTANCE_METERS and speed is not None and speed < STATION_STOP_SPEED_KMH:
         event_type = "arrived"
-
-    # تشخیص خروج از ایستگاه
-    elif (
-        previous_distance <= STATION_ARRIVAL_DISTANCE_METERS
-        and nearest_distance >= STATION_DEPARTURE_DISTANCE_METERS
-        and current_speed >= STATION_STOP_SPEED_KMH
-    ):
+    elif (last == "arrived" and distance >= STATION_DEPARTURE_DISTANCE_METERS
+          and speed is not None and speed >= STATION_STOP_SPEED_KMH):
         event_type = "departed"
-
+    elif (last is None and route_station.stop_order == stops[0][0].stop_order
+          and distance >= STATION_DEPARTURE_DISTANCE_METERS
+          and speed is not None and speed >= STATION_STOP_SPEED_KMH):
+        # Tracking can start after the vehicle leaves the first stop.
+        from app.services.route_geometry import route_segments, project, station_positions
+        from app.services.trip_route_snapshot_service import get_trip_route_snapshot
+        trip = db.query(Trip).filter(Trip.id == trip_id).first()
+        snapshot, _ = get_trip_route_snapshot(db, trip=trip) if trip else (None, False)
+        segments = route_segments((snapshot or {}).get("geometry"))
+        position = project(segments, latest.latitude, latest.longitude)
+        first = station_positions(segments, [station])[0] if segments else None
+        if (previous_distance is not None and previous_distance <= STATION_ARRIVAL_DISTANCE_METERS) or (
+                position and first and position[0] <= 80 and position[1] >= first[1] + STATION_DEPARTURE_DISTANCE_METERS):
+            event_type = "departed"
     if event_type is None:
         return None
-
-    # جلوگیری از ثبت رویداد تکراری
-    last_event = (
-        db.query(StationEvent)
-        .filter(
-            StationEvent.trip_id == trip_id,
-            StationEvent.station_id == nearest_station.id,
-        )
-        .order_by(
-            StationEvent.recorded_at.desc(),
-        )
-        .first()
-    )
-
-    if last_event is not None:
-        # ترتیب معتبر رویدادها:
-        # arrived -> departed
-        #
-        # اگر آخرین رویداد arrived باشد،
-        # ثبت arrived جدید مجاز نیست.
-        if (
-            event_type == "arrived"
-            and last_event.event_type == "arrived"
-        ):
-            return None
-
-        # اگر آخرین رویداد departed باشد،
-        # برای همین ایستگاه در همین سفر دوباره رویداد ثبت نمی‌کنیم.
-        if (
-            event_type == "arrived"
-            and last_event.event_type == "departed"
-        ):
-            return None
-
-        # departed فقط زمانی معتبر است
-        # که قبل از آن arrived ثبت شده باشد.
-        if (
-            event_type == "departed"
-            and last_event.event_type != "arrived"
-        ):
-            return None
-
-    event = save_station_event(
-        db,
-        trip_id=trip_id,
-        station_id=nearest_station.id,
-        event_type=event_type,
-        distance_meters=nearest_distance,
-        speed_kmh=current_speed,
-        recorded_at=latest.recorded_at,
-    )
-
-    return {
-        "station_event_id": event.id,
-        "trip_id": trip_id,
-        "station_id": nearest_station.id,
-        "station_name": nearest_station.name,
-        "stop_order": nearest_route_station.stop_order,
-        "event_type": event.event_type,
-        "distance_meters": event.distance_meters,
-        "speed_kmh": event.speed_kmh,
-        "recorded_at": event.recorded_at,
-    }
+    event = save_station_event(db, trip_id=trip_id, station_id=station.id, event_type=event_type,
+        distance_meters=distance, speed_kmh=float(speed), recorded_at=latest.recorded_at)
+    return {"station_event_id": event.id, "trip_id": trip_id, "station_id": station.id,
+        "station_name": station.name, "stop_order": route_station.stop_order,
+        "event_type": event.event_type, "distance_meters": event.distance_meters,
+        "speed_kmh": event.speed_kmh, "recorded_at": event.recorded_at}
 
 
 def get_station_events(
@@ -336,21 +212,11 @@ def get_station_stop_duration(
     if departure is None:
         return None
 
-    route_station = (
-        db.query(RouteStation)
-        .filter(
-            RouteStation.route_id == (
-                db.query(Trip)
-                .filter(Trip.id == trip_id)
-                .scalar_subquery()
-            ),
-            RouteStation.station_id == station_id,
-        )
-        .first()
-    )
-
-    if route_station is None:
+    route_stations = get_route_stations(db, trip_id=trip_id)
+    pair = next(((rs, st) for rs, st in route_stations if st.id == station_id), None)
+    if pair is None:
         return None
+    route_station, station = pair
 
     actual_stop_seconds = int(
         (
@@ -367,15 +233,6 @@ def get_station_stop_duration(
         actual_stop_seconds
         - planned_stop_seconds
     )
-
-    station = (
-        db.query(Station)
-        .filter(Station.id == station_id)
-        .first()
-    )
-
-    if station is None:
-        return None
 
     return {
         "trip_id": trip_id,

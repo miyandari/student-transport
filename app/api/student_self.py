@@ -245,3 +245,75 @@ def get_trip_availability(
         standing_available=standing_available,
         waitlist_count=waitlist_count,
     )
+
+
+# Optional, foreground-only proximity attendance for reserved trips.
+from pydantic import Field
+from app.models.trip_attendance import TripAttendance
+from app.services.trip_attendance_service import attendance_response, record_sample
+
+
+class AttendanceConsent(BaseModel):
+    enabled: bool
+
+
+class AttendanceSample(BaseModel):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    accuracy: float = Field(ge=0, le=10000)
+
+
+def _attendance_trip(db, user, trip_id, *, require_active=True):
+    student = _get_current_student(db, user)
+    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    if not trip or trip.university_id != student.university_id:
+        raise HTTPException(status_code=404, detail="سفر پیدا نشد")
+    reservation = (db.query(Reservation).filter(Reservation.trip_id == trip_id,
+                   Reservation.student_id == student.id, Reservation.status == "active").first())
+    if reservation is None:
+        raise HTTPException(status_code=400, detail="رزرو فعال لازم است")
+    if require_active and trip.status != "in_progress":
+        raise HTTPException(status_code=400, detail="سفر در حال حرکت نیست")
+    return student, trip, reservation
+
+
+@router.get("/students/me/trips/{trip_id}/attendance")
+def my_attendance(trip_id: int, db: Session = Depends(get_db),
+                  user: User = Depends(get_current_user)):
+    student, _, _ = _attendance_trip(db, user, trip_id, require_active=False)
+    item = db.query(TripAttendance).filter_by(trip_id=trip_id, student_id=student.id).first()
+    return attendance_response(item) if item else {"status": "not_started", "consent": False, "sample_count": 0}
+
+
+@router.post("/students/me/trips/{trip_id}/attendance/consent")
+def set_attendance_consent(trip_id: int, body: AttendanceConsent,
+                           db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    student, trip, reservation = _attendance_trip(db, user, trip_id, require_active=body.enabled)
+    item = db.query(TripAttendance).filter_by(trip_id=trip_id, student_id=student.id).with_for_update().first()
+    if item is None:
+        item = TripAttendance(trip_id=trip_id, student_id=student.id, reservation_id=reservation.id,
+                              status="observing", consent=False, sample_count=0)
+        db.add(item)
+    if item.status in {"confirmed", "absent"}:
+        raise HTTPException(status_code=400, detail="بررسی حضور نهایی شده است")
+    item.consent = body.enabled
+    if not body.enabled and item.status != "likely_present":
+        item.status = "needs_review"
+        item.sample_count = 0
+        item.first_match_at = item.last_match_at = None
+        item.last_vehicle_location_id = item.last_distance_meters = None
+    elif item.status == "needs_review":
+        item.status = "observing"
+    db.commit()
+    return attendance_response(item)
+
+
+@router.post("/students/me/trips/{trip_id}/attendance/sample")
+def sample_attendance(trip_id: int, body: AttendanceSample,
+                      db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    student, trip, _ = _attendance_trip(db, user, trip_id)
+    item = (db.query(TripAttendance).filter_by(trip_id=trip_id, student_id=student.id)
+            .with_for_update().first())
+    if item is None:
+        raise HTTPException(status_code=400, detail="ابتدا بررسی خودکار را فعال کنید")
+    return attendance_response(record_sample(db, item, trip, body.latitude, body.longitude, body.accuracy))

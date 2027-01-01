@@ -400,6 +400,8 @@ def update_route(
         db=db,
         route_id=route_id,
     )
+    from app.services.resource_archive_service import require_not_archived
+    require_not_archived(route)
 
     check_university_access(
         current_user=current_user,
@@ -421,6 +423,8 @@ def update_route(
         current_route_id=route.id,
     )
 
+    from app.services.resource_archive_service import freeze_route_history
+    freeze_route_history(db, route.id)
     route.name = name
     route.code = code
     route.direction = route_data.direction
@@ -460,6 +464,8 @@ def update_route_status(
         db=db,
         route_id=route_id,
     )
+    from app.services.resource_archive_service import require_not_archived
+    require_not_archived(route)
 
     check_university_access(
         current_user=current_user,
@@ -477,9 +483,24 @@ def update_route_status(
 
     return route
 
+class RouteDesignWaypoint(BaseModel):
+    segment: int = Field(ge=0)
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+
+
+class RouteStationOverride(BaseModel):
+    station_id: int = Field(gt=0)
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+
+
 class RouteGeometryUpdate(BaseModel):
     type: str = Field(default="LineString", pattern="^LineString$")
     coordinates: list[list[float]] = Field(min_length=2, max_length=20000)
+    design_waypoints: list[RouteDesignWaypoint] = Field(default_factory=list)
+    station_ids: list[int] | None = Field(default=None, min_length=2)
+    station_overrides: list[RouteStationOverride] | None = None
 
 
 @router.patch("/{route_id}/geometry", response_model=RouteResponse)
@@ -491,11 +512,68 @@ def update_route_geometry(
 ):
     check_management_role(current_user)
     route = get_route_or_404(db, route_id)
+    db.refresh(route, with_for_update=True)
+    from app.services.resource_archive_service import require_not_archived
+    require_not_archived(route)
     check_university_access(current_user=current_user, university_id=route.university_id)
     for point in geometry_data.coordinates:
         if len(point) != 2 or not (-180 <= point[0] <= 180) or not (-90 <= point[1] <= 90):
             raise HTTPException(status_code=400, detail="مختصات مسیر نامعتبر است")
-    route.geometry = {"type": "LineString", "coordinates": geometry_data.coordinates}
+    from app.models.route_station import RouteStation
+    from app.models.station import Station
+    from app.services.route_geometry import route_segments, station_positions, effective_station, station_overrides
+    rows = (db.query(RouteStation, Station).join(Station, Station.id == RouteStation.station_id)
+        .filter(RouteStation.route_id == route.id).order_by(RouteStation.stop_order).all())
+    if geometry_data.station_ids is not None:
+        ids = geometry_data.station_ids
+        if len(set(ids)) != len(ids):
+            raise HTTPException(status_code=400, detail="ایستگاه تکراری مجاز نیست")
+        stations = (db.query(Station).filter(Station.id.in_(ids),
+            Station.university_id == route.university_id, Station.is_active.is_(True)).all())
+        by_id = {station.id: station for station in stations}
+        if len(by_id) != len(ids):
+            raise HTTPException(status_code=400, detail="ایستگاه نامعتبر یا غیرفعال است")
+        ordered = [by_id[id_] for id_ in ids]
+    else:
+        ordered = [station for _, station in rows]
+    geometry = {"type": "LineString", "coordinates": geometry_data.coordinates}
+    if len(ordered) < 2:
+        raise HTTPException(status_code=400, detail="حداقل دو ایستگاه لازم است")
+    endpoints = {ordered[0].id, ordered[-1].id}
+    if geometry_data.station_overrides is None:
+        overrides = {id_: point for id_, point in station_overrides(route.geometry).items() if id_ in endpoints}
+    else:
+        overrides = {point.station_id: point.model_dump() for point in geometry_data.station_overrides}
+        if len(overrides) != len(geometry_data.station_overrides) or not set(overrides).issubset(endpoints):
+            raise HTTPException(status_code=400, detail="موقعیت اختصاصی فقط برای ابتدا و انتهای مسیر مجاز است")
+    positions = station_positions(route_segments(geometry), [effective_station(s, overrides) for s in ordered])
+    if len(ordered) < 2 or any(p is None or p[0] > 100 for p in positions):
+        raise HTTPException(status_code=400, detail="حداقل دو ایستگاه دارای مختصات نزدیک مسیر لازم است")
+    if any(point.segment >= len(ordered) - 1 for point in geometry_data.design_waypoints):
+        raise HTTPException(status_code=400, detail="نقطه میانی برای ترتیب ایستگاه‌ها نامعتبر است")
+    from app.services.resource_archive_service import freeze_route_history
+    freeze_route_history(db, route.id)
+    geometry["design_waypoints"] = [point.model_dump() for point in geometry_data.design_waypoints]
+    geometry["station_ids"] = [station.id for station in ordered]
+    geometry["station_overrides"] = list(overrides.values())
+    if geometry_data.station_ids is not None:
+        existing = {station.id: relation for relation, station in rows}
+        wanted = set(geometry_data.station_ids)
+        # Move old orders out of the target range before assigning new orders.
+        offset = max([rel.stop_order for rel, _ in rows] + [len(ordered)]) + len(ordered) + 1
+        for relation, station in rows:
+            if station.id not in wanted:
+                db.delete(relation)
+            else:
+                relation.stop_order += offset
+        db.flush()
+        for order, station in enumerate(ordered, start=1):
+            relation = existing.get(station.id)
+            if relation is None:
+                relation = RouteStation(route_id=route.id, station_id=station.id)
+                db.add(relation)
+            relation.stop_order = order
+    route.geometry = geometry
     route.geometry_version = (route.geometry_version or 0) + 1
     try:
         db.commit()
@@ -504,3 +582,13 @@ def update_route_geometry(
         db.rollback()
         raise
     return route
+
+
+@router.delete("/{route_id}", response_model=RouteResponse)
+def archive_route(route_id: int, db: Session = Depends(get_db),
+                  current_user: User = Depends(get_current_user)):
+    from app.services.resource_archive_service import archive_resource
+    check_management_role(current_user)
+    route = get_route_or_404(db=db, route_id=route_id)
+    check_university_access(current_user=current_user, university_id=route.university_id)
+    return archive_resource(db, route)

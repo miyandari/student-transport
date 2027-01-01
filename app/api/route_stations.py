@@ -223,6 +223,8 @@ def create_route_station(
         data.route_id,
         for_update=True,
     )
+    from app.services.resource_archive_service import require_not_archived
+    require_not_archived(route)
 
     station = get_station_or_404(
         db,
@@ -278,6 +280,8 @@ def create_route_station(
         stop_duration_seconds=data.stop_duration_seconds,
     )
 
+    from app.services.resource_archive_service import freeze_route_history
+    freeze_route_history(db, route.id)
     db.add(route_station)
 
     try:
@@ -494,6 +498,8 @@ def update_route_station(
         route_station.route_id,
         for_update=True,
     )
+    from app.services.resource_archive_service import require_not_archived
+    require_not_archived(route)
 
     check_university_access(
         current_user,
@@ -549,6 +555,8 @@ def update_route_station(
             detail="این ترتیب قبلاً استفاده شده است",
         )
 
+    from app.services.resource_archive_service import freeze_route_history
+    freeze_route_history(db, route.id)
     route_station.station_id = data.station_id
     route_station.stop_order = data.stop_order
     route_station.estimated_minutes_from_start = (
@@ -613,6 +621,9 @@ def delete_route_station(
         route.university_id,
     )
 
+    from app.services.resource_archive_service import freeze_route_history, require_not_archived
+    require_not_archived(route)
+    freeze_route_history(db, route.id)
     db.delete(route_station)
 
     try:

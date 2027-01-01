@@ -14,6 +14,8 @@ def build_route_snapshot_payload(
     route_stations: list[RouteStation],
 ) -> dict:
     """ساخت payload مستقل مسیر و ایستگاه‌ها برای یک سفر."""
+    from app.services.route_geometry import effective_station, station_overrides
+    overrides = station_overrides(route.geometry)
     stations = []
 
     for route_station in sorted(
@@ -23,6 +25,7 @@ def build_route_snapshot_payload(
         station = route_station.station
         if station is None:
             continue
+        station = effective_station(station, overrides)
 
         stations.append(
             {
@@ -149,3 +152,35 @@ def get_trip_route_snapshot(
         ),
         False,
     )
+
+
+def get_effective_stations(db: Session, trip: Trip):
+    """Use the trip's frozen stops whenever a snapshot exists."""
+    from types import SimpleNamespace
+    snapshot, _ = get_trip_route_snapshot(db, trip=trip)
+    if not snapshot:
+        return []
+    rows = []
+    for item in snapshot.get("stations", []):
+        if item.get("latitude") is None or item.get("longitude") is None:
+            continue
+        station = SimpleNamespace(id=item["station_id"], name=item.get("name"),
+            latitude=item["latitude"], longitude=item["longitude"], address=item.get("address"))
+        stop = SimpleNamespace(id=item.get("route_station_id"), station_id=station.id,
+            stop_order=item["stop_order"], estimated_minutes_from_start=item.get("estimated_minutes_from_start"),
+            stop_duration_seconds=item.get("stop_duration_seconds"))
+        rows.append((stop, station))
+    return sorted(rows, key=lambda row: row[0].stop_order)
+
+def validate_trip_route_design(db: Session, trip: Trip):
+    from fastapi import HTTPException
+    from app.services.route_geometry import route_segments, station_positions
+    snapshot, _ = get_trip_route_snapshot(db, trip=trip)
+    geometry = (snapshot or {}).get("geometry") or {}
+    stops = get_effective_stations(db, trip)
+    segments = route_segments(geometry)
+    ids = [station.id for _, station in stops]
+    positions = station_positions(segments, [station for _, station in stops])
+    if (not segments or len(stops) < 2 or any(p is None or p[0] > 100 for p in positions)
+            or (geometry.get("station_ids") is not None and geometry["station_ids"] != ids)):
+        raise HTTPException(status_code=400, detail="مسیر سفر کامل نیست یا ایستگاه‌ها تغییر کرده‌اند. مسیر را در نقشه طراحی و ذخیره کنید.")

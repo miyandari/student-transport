@@ -6,6 +6,11 @@ from app.models.user import User
 from app.models.service import Service
 from app.models.schedule import Schedule
 from app.models.contract import Contract
+from app.models.contract_driver import ContractDriver
+from app.models.contract_vehicle import ContractVehicle
+from app.models.driver import Driver
+from app.models.vehicle import Vehicle
+from app.models.trip import Trip
 from app.schemas.schedule import ScheduleCreate, ScheduleResponse
 from app.core.dependencies import (
     get_current_user,
@@ -373,6 +378,36 @@ def get_schedules_endpoint(
     )
 
 
+@router.get("/available-resources")
+def get_schedule_resources(
+    service_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    check_management_role(current_user)
+    service = get_active_service(db, service_id)
+    validate_service_for_schedule(db, current_user, service.university_id, service.id)
+    if service.contract_id is None:
+        return {"drivers": [], "vehicles": []}
+
+    drivers = (db.query(Driver)
+        .join(ContractDriver, ContractDriver.driver_id == Driver.id)
+        .filter(ContractDriver.contract_id == service.contract_id,
+                ContractDriver.is_active.is_(True), Driver.is_active.is_(True),
+                Driver.university_id == service.university_id)
+        .order_by(Driver.last_name, Driver.first_name).all())
+    vehicles = (db.query(Vehicle)
+        .join(ContractVehicle, ContractVehicle.vehicle_id == Vehicle.id)
+        .filter(ContractVehicle.contract_id == service.contract_id,
+                ContractVehicle.is_active.is_(True), Vehicle.is_active.is_(True),
+                Vehicle.university_id == service.university_id)
+        .order_by(Vehicle.plate_number).all())
+    return {
+        "drivers": [{"id": d.id, "first_name": d.first_name, "last_name": d.last_name} for d in drivers],
+        "vehicles": [{"id": v.id, "plate_number": v.plate_number, "capacity": v.capacity} for v in vehicles],
+    }
+
+
 @router.get(
     "/{schedule_id}",
     response_model=ScheduleResponse,
@@ -557,3 +592,26 @@ def update_schedule_status_endpoint(
         schedule_id=schedule_id,
         is_active=is_active,
     )
+
+
+@router.delete("/{schedule_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_schedule_endpoint(
+    schedule_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    check_management_role(current_user)
+    schedule = get_schedule_or_404(db, schedule_id)
+    if current_user.role == Roles.COMPANY_ADMIN:
+        raise HTTPException(status_code=403, detail="حذف برنامه فقط توسط مدیریت دانشگاه انجام می‌شود")
+    check_university_access(current_user, schedule.university_id)
+    try:
+        # Existing trips remain available for reporting and operation.
+        db.query(Trip).filter(Trip.schedule_id == schedule.id).update(
+            {Trip.schedule_id: None}, synchronize_session=False
+        )
+        db.delete(schedule)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise

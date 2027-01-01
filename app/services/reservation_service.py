@@ -359,6 +359,10 @@ def create_reservation(
         for_update=True,
     )
 
+    from app.models.service import Service
+    service = db.query(Service).filter(Service.id == trip.service_id).with_for_update().first()
+    if service is None or service.deleted_at is not None:
+        raise HTTPException(status_code=409, detail="این سرویس بایگانی شده است")
     validate_trip_for_reservation(trip)
 
     student = get_student(
