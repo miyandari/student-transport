@@ -519,6 +519,7 @@ class RouteGeometryUpdate(BaseModel):
     station_overrides: list[RouteStationOverride] | None = None
     excluded_locations: list[BusRoutePoint] | None = Field(default=None, max_length=50)
     direction_rules: list[DirectionRule] | None = Field(default=None, max_length=5)
+    design_mode: str | None = Field(default=None, pattern="^(manual|road)$")
 
 
 @router.patch("/{route_id}/geometry", response_model=RouteResponse)
@@ -561,6 +562,7 @@ def update_route_geometry(
     if any(violates_direction(geometry_data.coordinates, rule["coordinates"]) for rule in rules):
         raise HTTPException(status_code=422, detail="مسیر با جهت مجاز تعیین‌شده سازگار نیست.")
     geometry["direction_rules"] = rules
+    geometry["design_mode"] = geometry_data.design_mode or (route.geometry or {}).get("design_mode", "road")
     if len(ordered) < 2:
         raise HTTPException(status_code=400, detail="حداقل دو ایستگاه لازم است")
     endpoints = {ordered[0].id, ordered[-1].id}
