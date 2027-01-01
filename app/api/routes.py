@@ -592,3 +592,21 @@ def archive_route(route_id: int, db: Session = Depends(get_db),
     route = get_route_or_404(db=db, route_id=route_id)
     check_university_access(current_user=current_user, university_id=route.university_id)
     return archive_resource(db, route)
+
+class BusRoutePoint(BaseModel):
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+
+
+class BusRouteRequest(BaseModel):
+    points: list[BusRoutePoint] = Field(min_length=2, max_length=50)
+
+
+@router.post("/calculate-bus")
+def calculate_bus_route_endpoint(
+    data: BusRouteRequest,
+    current_user: User = Depends(get_current_user),
+):
+    check_management_role(current_user)
+    from app.services.bus_routing import calculate_bus_route
+    return calculate_bus_route([(point.lat, point.lng) for point in data.points])

@@ -404,7 +404,7 @@ def get_schedule_resources(
         .order_by(Vehicle.plate_number).all())
     return {
         "drivers": [{"id": d.id, "first_name": d.first_name, "last_name": d.last_name} for d in drivers],
-        "vehicles": [{"id": v.id, "plate_number": v.plate_number, "capacity": v.capacity} for v in vehicles],
+        "vehicles": [{"id": v.id, "plate_number": v.plate_number, "capacity": v.capacity, "driver_id": v.driver_id} for v in vehicles],
     }
 
 
