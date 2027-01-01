@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -495,12 +495,30 @@ class RouteStationOverride(BaseModel):
     lng: float = Field(ge=-180, le=180)
 
 
+class BusRoutePoint(BaseModel):
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+
+
+class DirectionRule(BaseModel):
+    coordinates: list[tuple[float, float]] = Field(min_length=2, max_length=100)
+
+    @field_validator("coordinates")
+    @classmethod
+    def valid_coordinates(cls, value):
+        if any(not (-180 <= x <= 180 and -90 <= y <= 90) for x, y in value):
+            raise ValueError("Invalid coordinates")
+        return value
+
+
 class RouteGeometryUpdate(BaseModel):
     type: str = Field(default="LineString", pattern="^LineString$")
     coordinates: list[list[float]] = Field(min_length=2, max_length=20000)
     design_waypoints: list[RouteDesignWaypoint] = Field(default_factory=list)
     station_ids: list[int] | None = Field(default=None, min_length=2)
     station_overrides: list[RouteStationOverride] | None = None
+    excluded_locations: list[BusRoutePoint] | None = Field(default=None, max_length=50)
+    direction_rules: list[DirectionRule] | None = Field(default=None, max_length=5)
 
 
 @router.patch("/{route_id}/geometry", response_model=RouteResponse)
@@ -537,6 +555,12 @@ def update_route_geometry(
     else:
         ordered = [station for _, station in rows]
     geometry = {"type": "LineString", "coordinates": geometry_data.coordinates}
+    rules = ([rule.model_dump() for rule in geometry_data.direction_rules]
+             if geometry_data.direction_rules is not None else (route.geometry or {}).get("direction_rules", []))
+    from app.services.bus_routing import violates_direction
+    if any(violates_direction(geometry_data.coordinates, rule["coordinates"]) for rule in rules):
+        raise HTTPException(status_code=422, detail="مسیر با جهت مجاز تعیین‌شده سازگار نیست.")
+    geometry["direction_rules"] = rules
     if len(ordered) < 2:
         raise HTTPException(status_code=400, detail="حداقل دو ایستگاه لازم است")
     endpoints = {ordered[0].id, ordered[-1].id}
@@ -556,6 +580,10 @@ def update_route_geometry(
     geometry["design_waypoints"] = [point.model_dump() for point in geometry_data.design_waypoints]
     geometry["station_ids"] = [station.id for station in ordered]
     geometry["station_overrides"] = list(overrides.values())
+    if geometry_data.excluded_locations is not None:
+        geometry["excluded_locations"] = [point.model_dump() for point in geometry_data.excluded_locations]
+    elif route.geometry:
+        geometry["excluded_locations"] = route.geometry.get("excluded_locations", [])
     if geometry_data.station_ids is not None:
         existing = {station.id: relation for relation, station in rows}
         wanted = set(geometry_data.station_ids)
@@ -593,13 +621,10 @@ def archive_route(route_id: int, db: Session = Depends(get_db),
     check_university_access(current_user=current_user, university_id=route.university_id)
     return archive_resource(db, route)
 
-class BusRoutePoint(BaseModel):
-    lat: float = Field(ge=-90, le=90)
-    lng: float = Field(ge=-180, le=180)
-
-
 class BusRouteRequest(BaseModel):
     points: list[BusRoutePoint] = Field(min_length=2, max_length=50)
+    excluded_locations: list[BusRoutePoint] = Field(default_factory=list, max_length=50)
+    direction_rules: list[DirectionRule] = Field(default_factory=list, max_length=5)
 
 
 @router.post("/calculate-bus")
@@ -609,4 +634,6 @@ def calculate_bus_route_endpoint(
 ):
     check_management_role(current_user)
     from app.services.bus_routing import calculate_bus_route
-    return calculate_bus_route([(point.lat, point.lng) for point in data.points])
+    return calculate_bus_route([(point.lat, point.lng) for point in data.points],
+                               [(point.lat, point.lng) for point in data.excluded_locations],
+                               [rule.coordinates for rule in data.direction_rules])
