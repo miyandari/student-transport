@@ -514,6 +514,7 @@ class DirectionRule(BaseModel):
 class RouteGeometryUpdate(BaseModel):
     type: str = Field(default="LineString", pattern="^LineString$")
     coordinates: list[list[float]] = Field(min_length=2, max_length=20000)
+    direction: str | None = Field(default=None, pattern="^(outbound|inbound)$")
     design_waypoints: list[RouteDesignWaypoint] = Field(default_factory=list)
     station_ids: list[int] | None = Field(default=None, min_length=2)
     station_overrides: list[RouteStationOverride] | None = None
@@ -604,6 +605,8 @@ def update_route_geometry(
                 db.add(relation)
             relation.stop_order = order
     route.geometry = geometry
+    if geometry_data.direction is not None:
+        route.direction = geometry_data.direction
     route.geometry_version = (route.geometry_version or 0) + 1
     try:
         db.commit()
