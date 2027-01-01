@@ -25,6 +25,7 @@ class VehicleCreate(BaseModel):
 
 class VehicleResponse(BaseModel):
     id: int
+    transport_company_id: int | None = None
     university_id: int
     driver_id: int | None
     plate_number: str
